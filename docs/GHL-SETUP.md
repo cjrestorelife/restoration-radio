@@ -20,10 +20,10 @@ The GHL page holds one small block of code (the "snippet"). That block loads the
 
 ## Part 1: Firebase (about 20 minutes, one time)
 
-**CONFIRM first:** which Google account owns the station's Firebase project. RMG's Google Workspace is the natural home, since Restoration Radio is an RMG DBA.
+**Owner:** sign in to Firebase as **admin@restorationrecords.net**, Restoration Records' own Google account. That account owns the project, its billing and its data.
 
 1. **Create the project.**
-   1. Go to console.firebase.google.com and click **Create a project**.
+   1. Signed in as admin@restorationrecords.net, go to console.firebase.google.com and click **Create a project**.
    2. Name it `restoration-radio`. You can turn Google Analytics off.
 2. **Turn on sign-in.**
    1. Go to **Build → Authentication → Get started → Sign-in method**.
@@ -46,7 +46,7 @@ The GHL page holds one small block of code (the "snippet"). That block loads the
    3. These values are meant to be public. The security rules are what protect the data.
 7. **Add the Booth team (admins).**
    1. Go to **Firestore → Start collection**, collection ID `admins`.
-   2. Add one document per Booth member. The **Document ID** is their Google sign-in email in lowercase, for example `admin@restorationstudiosatl.com`. Add any field, such as `role` = `booth`.
+   2. Add one document per Booth member. The **Document ID** is their Google sign-in email in lowercase, starting with `admin@restorationrecords.net`. Add any field, such as `role` = `booth`.
    3. Only people listed here see **The Booth** and can approve songs or run the stream. To remove someone, delete their document.
 
 ## Hosting the app code: choose one
@@ -70,23 +70,22 @@ The GHL snippet loads `rr.js`, which is about 200 KB, from one of these two plac
 
 ## Part 2: GoHighLevel page and domain
 
-8. **Make the page.**
-   1. In the RMG / Restoration Records sub-account, go to **Sites → Websites** and create a website named **Restoration Radio** with one blank page.
-   2. Set the page path to `/` (home).
-   3. Remove any default header, footer or sections.
-   4. Add one full-width section with one row and one column.
-   5. Drag in the **Custom JS/HTML** (Code) element.
-9. **Paste the snippet.**
-   1. Open `standalone/dist/ghl-snippet.html` from this repo.
-   2. Replace the `PASTE_…` values with the Firebase values from step 6.
-   3. Paste the whole block into the Code element and click **Save**.
-   4. In the page's **Settings → SEO meta**, set the title to "Restoration Radio" and the description to "24/7 Kingdom radio from Atlanta. For the people, by the people."
-   5. Use `thumb.png` as the social image.
+This is set up the same way as the Staff Portal (staff.restorationstudios.com): a GHL Funnel page, with the code in its Footer Tracking Code.
+
+8. **Make the funnel.**
+   1. Switch to the **Restoration Records** sub-account.
+   2. Go to **Sites → Funnels → + New funnel → From blank** and name it **Restoration Radio**.
+   3. Add one step named "Radio" at path `/` and open it in the editor.
+   4. Delete every default section, so the page is blank. Don't add a header, footer, menu, popup or chat widget.
+9. **Paste the code into the Footer Tracking Code.**
+   1. In the step editor, open **Settings → Tracking Code → Footer Code**.
+   2. Paste the whole block from `standalone/dist/ghl-snippet.html`, with your Firebase values from step 6 in place of `PASTE_…`.
+   3. Save. Don't edit that code later except to update it (see "Updating the app later").
+   4. In **Settings → SEO meta**, set the title to "Restoration Radio" and the description to "24/7 Kingdom radio from Atlanta. For the people, by the people." Use `thumb.png` as the social image.
 10. **Connect the domain.**
-    1. In GHL go to **Settings → Domains → Add domain** and enter `radio.restorationrecords.net`.
-    2. GHL shows a **CNAME** record. Add exactly that record at the DNS host for restorationrecords.net: Host `radio`, Value as shown by GHL.
-    3. Back in GHL, click **Verify**.
-    4. Link the domain to the Restoration Radio website and its home page. SSL is issued automatically, usually within an hour.
+    1. At the DNS host for restorationrecords.net, add the record **radio CNAME sites.ludicrous.cloud**. This is the same target the Staff Portal uses; if GHL's Domains screen shows a different value, use GHL's.
+    2. In the Restoration Records sub-account, go to **Settings → Domains → Add domain**, enter `radio.restorationrecords.net` and click **Verify**.
+    3. Link the domain to the **Restoration Radio** funnel, with the Radio step as the home page. SSL is issued automatically, usually within an hour.
 11. **First run.**
     1. Open https://radio.restorationrecords.net and click **Sign in with Google** using an email from step 7. **The Booth** appears in the menu.
     2. In The Booth, open **Shows → Add the starter schedule**. This adds Bible & Beats (Thursdays at 6), Fresh From the Booth, Testimony Tuesday and Spoken Word Sunday.

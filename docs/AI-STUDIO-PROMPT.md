@@ -13,9 +13,10 @@ Theme color: #0b0b0c (black background), accent red #e3262d.
 
 Layout rules:
 - No header, no footer, no navigation menu, no popups, no chat widget.
-- One full-width section with zero padding, one row, one column.
-- In that column, one Custom Code (Custom JS/HTML) element containing EXACTLY the code below.
-  Do not edit, reformat, minify or "improve" the code. Paste it character for character.
+- Build it as a Funnel named "Restoration Radio" in the Restoration Records sub-account, one blank step at /.
+- Delete all default sections: the page body stays empty.
+- Put EXACTLY the code below in the step's Settings > Tracking Code > Footer Code (the same way the
+  Staff Portal is set up). Do not edit, reformat, minify or "improve" the code. Paste it character for character.
 
 <script>
   window.RR_CONFIG = {
