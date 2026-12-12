@@ -73,4 +73,8 @@ ${cfgTpl}
 <script src="rr.js"></script>
 </body></html>
 `);
+// Copy for Firebase Hosting (the no-GitHub option): firebase deploy --only hosting serves rr.js and rr.css from https://<project>.web.app/
+const PUB = path.join(__dirname, 'firebase', 'public'); fs.mkdirSync(PUB, {recursive: true});
+for (const f of ['rr.js', 'rr.css']) fs.copyFileSync(path.join(OUT, f), path.join(PUB, f));
+fs.writeFileSync(path.join(OUT, 'ghl-snippet-firebase-hosting.html'), fs.readFileSync(path.join(OUT, 'ghl-snippet.html'), 'utf8').replace(/<script src="https:\/\/cdn[^"]+"><\/script>/, '<script src="https://PASTE_PROJECT_ID.web.app/rr.js?v=' + pkg.version + '"></script>'));
 console.log('built', Object.fromEntries(fs.readdirSync(OUT).map(f => [f, fs.statSync(path.join(OUT, f)).size])));

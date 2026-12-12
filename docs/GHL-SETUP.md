@@ -49,6 +49,25 @@ The GHL page holds one small block of code (the "snippet"). That block loads the
    2. Add one document per Booth member. The **Document ID** is their Google sign-in email in lowercase, for example `admin@restorationstudiosatl.com`. Add any field, such as `role` = `booth`.
    3. Only people listed here see **The Booth** and can approve songs or run the stream. To remove someone, delete their document.
 
+## Hosting the app code: choose one
+
+The GHL snippet loads `rr.js`, which is about 200 KB, from one of these two places.
+
+- **A. GitHub + jsDelivr (simplest, no computer setup).**
+  - The `restoration-radio` repo must be **public**, because jsDelivr only serves public repos. The code has no passwords or keys in it.
+  - Use `standalone/dist/ghl-snippet.html`.
+- **B. Firebase Hosting (keeps the GitHub repo private).**
+  - On any computer with Node.js, sign in to Firebase:
+    ```bash
+    npx firebase-tools login
+    ```
+  - From `standalone/firebase`, deploy the app files and the rules in one go:
+    ```bash
+    npx firebase-tools deploy --project PASTE_PROJECT_ID --only hosting,firestore,storage
+    ```
+    This also publishes the rules from steps 4 and 5, so you can skip pasting them.
+  - Use `standalone/dist/ghl-snippet-firebase-hosting.html`.
+
 ## Part 2: GoHighLevel page and domain
 
 8. **Make the page.**
@@ -100,6 +119,7 @@ Every event below arrives in GHL as a form-style POST with these fields: `event`
        - `song_submitted` → tag `radio-submitted`, then an Internal Notification: "New song to review: {song_title} by {artist_name}"
        - `song_decision` → **Send Email** to the contact, using a template that includes {song_title}, {decision} and {note}. Tag `radio-approved` when the decision is Approved.
     4. Optional: add artists to a "Radio Artists" pipeline with stages Submitted → Approved → On air.
+    5. Ready-made email templates for the three decisions, plus the Booth notification text, are in `docs/ghl-emails/`. Paste each into Marketing → Emails → Templates → Code editor.
 16. **Publish** the workflow.
 17. **Before launch, get CJ's sign-off on:**
     - the email templates
