@@ -1,0 +1,6 @@
+{
+  "indexes": [
+    {"collectionGroup": "chat", "queryScope": "COLLECTION", "fields": [{"fieldPath": "room", "order": "ASCENDING"}, {"fieldPath": "ts", "order": "DESCENDING"}]}
+  ],
+  "fieldOverrides": []
+}
