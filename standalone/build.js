@@ -52,17 +52,16 @@ html.rr-on body>:not(.rr-keep):not(script):not(style):not(link){display:none!imp
 html.rr-on .rr-keep *,html.rr-on .rr-keep *::before,html.rr-on .rr-keep *::after{box-sizing:border-box}
 `;
 fs.writeFileSync(path.join(OUT, 'rr.css'), asciiCss(css));
+// Firebase web config (public by design; the security rules protect the data). Set RR_FB as JSON to bake it in.
+const FBC = process.env.RR_FB ? JSON.parse(process.env.RR_FB) : {apiKey: 'PASTE_API_KEY', authDomain: 'PASTE_PROJECT_ID.firebaseapp.com', projectId: 'PASTE_PROJECT_ID', appId: 'PASTE_APP_ID'};
 const cfgTpl = `<script>
   window.RR_CONFIG = {
     firebase: {
-      apiKey: "PASTE_API_KEY",
-      authDomain: "PASTE_PROJECT_ID.firebaseapp.com",
-      projectId: "PASTE_PROJECT_ID",
-      storageBucket: "PASTE_PROJECT_ID.firebasestorage.app",
-      appId: "PASTE_APP_ID"
-    },
-    // Optional: your GoHighLevel workflow "Inbound Webhook" URL. Leave "" to turn the CRM link off.
-    ghlWebhook: ""
+      apiKey: "${FBC.apiKey}",
+      authDomain: "${FBC.authDomain}",
+      projectId: "${FBC.projectId}",
+      appId: "${FBC.appId}"
+    }
   };
 </script>`;
 fs.writeFileSync(path.join(OUT, 'ghl-snippet.html'), `<!-- Restoration Radio: paste this whole block into ONE "Custom Code" element on a blank GoHighLevel page. -->
@@ -80,5 +79,4 @@ ${cfgTpl}
 // Copy for Firebase Hosting (the no-GitHub option): firebase deploy --only hosting serves rr.js and rr.css from https://<project>.web.app/
 const PUB = path.join(__dirname, 'firebase', 'public'); fs.mkdirSync(PUB, {recursive: true});
 for (const f of ['rr.js', 'rr.css']) fs.copyFileSync(path.join(OUT, f), path.join(PUB, f));
-fs.writeFileSync(path.join(OUT, 'ghl-snippet-firebase-hosting.html'), fs.readFileSync(path.join(OUT, 'ghl-snippet.html'), 'utf8').replace(/<script src="https:\/\/cdn[^"]+"><\/script>/, '<script src="https://PASTE_PROJECT_ID.web.app/rr.js?v=' + pkg.version + '"></script>'));
 console.log('built', Object.fromEntries(fs.readdirSync(OUT).map(f => [f, fs.statSync(path.join(OUT, f)).size])));

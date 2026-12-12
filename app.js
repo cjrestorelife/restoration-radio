@@ -52,7 +52,7 @@ const clock = ms => new Date(ms).toLocaleTimeString([], {hour:'numeric', minute:
 const etClock = (ms = Date.now(), sec) => new Date(ms).toLocaleTimeString('en-US', {timeZone:TZ, hour:'numeric', minute:'2-digit', ...(sec ? {second:'2-digit'} : {})});
 const ago = ms => { const d = (Date.now() - ms) / 1000; if (d < 60) return 'just now'; if (d < 3600) return Math.floor(d / 60) + 'm ago'; if (d < 86400) return Math.floor(d / 3600) + 'h ago'; return new Date(ms).toLocaleDateString([], {month:'short', day:'numeric'}); };
 const icon = (n, c = '') => `<svg class="ic ${c}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
-const blob = id => /^[A-Za-z0-9_-]{6,80}$/.test(String(id || '')) ? (typeof window.RR_MEDIA_URL === 'function' ? window.RR_MEDIA_URL(id) : '/_blob/' + id) : '';
+const blob = id => { const s = String(id || ''); if (/^https:\/\//i.test(s)) return https(s); return /^[A-Za-z0-9_-]{6,80}$/.test(s) ? (typeof window.RR_MEDIA_URL === 'function' ? window.RR_MEDIA_URL(s) : '/_blob/' + s) : ''; };
 /* standalone builds (radio.restorationrecords.net) provide window.claude.signIn; inside Claude sign-in is handled by claude.ai */
 /* Optional CRM hook: the GoHighLevel build sets window.RR_CRM; inside Claude it does nothing. */
 const crm = (kind, data) => { try { if (typeof window.RR_CRM === 'function') window.RR_CRM(kind, data || {}); } catch (e) {} };
@@ -78,10 +78,14 @@ function openModal(title, body, opt = {}) {
 const closeModal = () => { $('#modal').innerHTML = ''; };
 function errMsg(e) {
   const c = e && e.code;
+  if (c === 'ghl_not_connected') return 'Connect GoHighLevel first: The Booth → Station → GoHighLevel connection. Songs and art are stored in your GoHighLevel media library.';
+  if (c === 'ghl_auth') return 'GoHighLevel didn’t accept the connection. Check the private integration token in The Booth → Station.';
+  if (c === 'ghl_error') return 'GoHighLevel couldn’t take that file' + (e.message ? ' (' + String(e.message).slice(0, 120) + ')' : '') + '. Try again in a moment.';
+  if (c === 'media_missing') return 'That upload is no longer waiting on the station. Ask the artist to send it again.';
   if (c === 'quota_exceeded') return 'The station storage is full. Ask the station team to clear older items.';
   if (c === 'invalid_argument' || c === 'permission_denied') return 'You don’t have permission to do that here. Ask the station for contributor access.';
   if (c === 'resource_exhausted' || c === 'rate_limited') return 'Too many requests at once. Wait a moment and try again.';
-  if (c === 'too_large') return 'That file is over 32 MB after preparing it. Export a smaller file (MP3 at 320 kbps works).';
+  if (c === 'too_large') return 'That file is over 25 MB after preparing it. Export a smaller file (MP3 at 256 kbps works).';
   if (c === 'unsupported_type') return 'This browser couldn’t prepare that file. Export the song as an MP3 (320 kbps) or M4A and try again.';
   return 'Something went wrong. Please try again.';
 }
@@ -559,6 +563,7 @@ function boot() {
   c.use('db').then(db => { S.db = db; if (!db) { S.noDb = true; renderNotice(); refresh(); return; } startShared(); startMine(); }).catch(() => { S.noDb = true; renderNotice(); refresh(); });
   c.use('room').then(r => { S.room = r; if (r) startRoom(); }).catch(() => {});
   c.use('assets').then(a => { S.assets = a; refresh(); }).catch(() => {});
+  addEventListener('rr:media', () => { const g = $('#ghl-status'); if (g) g.innerHTML = ghlStatus(); if (!(S.route === 'control' && S.ctab === 'station')) refresh(); });
   c.use('sample').then(s => { S.sample = s; refresh(); }).catch(() => {});
   c.use('tts').then(t => { S.tts = t; refresh(); }).catch(() => {});
 }
@@ -747,7 +752,7 @@ function renderHere() {
 function renderNotice() {
   const el = $('#notice'); if (!el) return;
   let msg = '';
-  if (S.noDb) msg = 'Sign in to claude.ai to hear the station and join the conversation.';
+  if (S.noDb) msg = canSignIn() ? 'The station couldn’t connect. Check your internet connection and reload the page.' : 'Sign in to claude.ai to hear the station and join the conversation.';
   else if (S.slow) msg = 'The station’s data is taking longer than usual to load. What you see may be out of date.';
   el.hidden = !msg; el.innerHTML = msg ? `<span class="lamp on"></span><span>${esc(msg)}</span>` : '';
 }
@@ -1212,7 +1217,7 @@ function vAbout() {
       <li>If your song is approved, you grant Restoration Radio a non-exclusive, royalty-free license to stream the recording on its channels and to use your name, likeness and artwork to promote it. You keep all ownership.</li>
       <li>You can ask for a song to be taken off the station at any time by contacting us.</li>
       <li>Your public profile shows the details you choose to share, including any booking email.</li></ul></div>
-    <div class="card" style="margin-top:16px"><h2>Privacy</h2><p class="lede" style="margin-top:8px;font-size:16px">We keep what the app needs to work: your account id, the profile you create, your submissions and requests, comments and chat messages, and your private crate. Other listeners see your display name next to what you post. If you choose, your first name and dedication may be read on air. Live presence shows who is in the room right now and isn’t stored. We don’t sell data or run ad tracking.${window.RR_CRM && window.RR_CRM.on ? ' When you sign in, build an artist profile or submit a song, your name, email and those details go to the station’s own contact system (GoHighLevel, run by Restoration Media Group) so the team can reply, and so you get an email when your song is decided. Ask us any time to be removed.' : ''}</p></div>
+    <div class="card" style="margin-top:16px"><h2>Privacy</h2><p class="lede" style="margin-top:8px;font-size:16px">We keep what the app needs to work: your account id, the profile you create, your submissions and requests, comments and chat messages, and your private crate. Other listeners see your display name next to what you post. If you choose, your first name and dedication may be read on air. Live presence shows who is in the room right now and isn’t stored. We don’t sell data or run ad tracking.${window.RR_CRM && window.RR_CRM.on ? ' When you sign in, build an artist profile or submit a song, your name, email and those details go to the station’s own contact system (GoHighLevel, run by Restoration Media Group) so the team can reply and follow up about your music. Ask us any time to be removed.' : ''}</p></div>
     <div class="card" style="margin-top:16px"><h2>Listening on a facility tablet</h2><p class="lede" style="margin-top:8px;font-size:16px">Facility mode turns a device into a listening-only player: songs cleared for facilities, large controls, and no chat, links or contact details. Switch it on in Listening settings.</p></div>
     <div class="card" style="margin-top:16px"><h2>Contact</h2><div class="cline" style="margin-top:10px">${icon('mail')}<span class="mono">${esc(em)}</span><button class="btn ghost sm" data-act="copy" data-v="${esc(em)}">${icon('copy')}Copy</button></div>
       <div class="cline" style="margin-top:8px">${icon('phone')}<span class="mono">(404) 704-0718</span><button class="btn ghost sm" data-act="copy" data-v="(404) 704-0718">${icon('copy')}Copy</button></div>
@@ -1359,7 +1364,22 @@ function cStation() {
     <div class="field"><label for="st-contact">Station contact email</label><input class="inp" id="st-contact" type="email" value="${esc(c.contact || '')}" placeholder="info@restorationstudiosatl.com"></div>
     <h3 style="margin-top:8px">More Restoration links</h3>
     <div class="fgrid">${[['studios','Restoration Studios (Book a session)'],['biblebeats','Bible & Beats'],['studiogrind','Studio Grind Academy'],['records','Restoration Records'],['films','Restoration Films'],['give','Give to Restore Life']].map(([k, n]) => `<div class="field"><label for="ln-${k}">${esc(n)}</label><input class="inp" id="ln-${k}" type="url" value="${esc(L[k] || '')}" placeholder="https://"></div>`).join('')}</div>
-    <div class="row"><button class="btn red" type="submit">${icon('check')}Save settings</button></div></form>`;
+    <div class="row"><button class="btn red" type="submit">${icon('check')}Save settings</button></div></form>
+    ${window.claude && typeof window.claude.ghlConnect === 'function' ? `<form class="card stack" id="ghl-form" style="margin-top:16px" autocomplete="off"><h2>GoHighLevel connection</h2>
+    <p class="small muted">Songs and artwork are stored in the Restoration Records media library in GoHighLevel, and sign-ups, artist profiles, submissions and decisions become contacts there (tags start with “radio”). This uses a GoHighLevel private integration token with the medias and contacts scopes. Only the Booth team can read it.</p>
+    <div id="ghl-status" class="small">${ghlStatus()}</div>
+    <div class="fgrid"><div class="field"><label for="ghl-loc">Location ID</label><input class="inp mono" id="ghl-loc" maxlength="60" value="" placeholder="The sub-account id from the GoHighLevel address bar"></div>
+    <div class="field"><label for="ghl-token">Private integration token</label><input class="inp mono" id="ghl-token" type="password" maxlength="200" value="" placeholder="pit-…"></div></div>
+    <div class="row"><button class="btn red" type="submit">${icon('check')}Connect</button></div></form>` : ''}`;
+}
+function ghlStatus() {
+  const y = window.RR_SYNC; if (!y) return '';
+  const parts = [y.connected ? '<b style="color:var(--ok,#3fb950)">Connected.</b>' : '<b style="color:var(--red-hi)">Not connected.</b> Uploads in The Booth and the CRM sync wait until it is.'];
+  if (y.outbox) parts.push(plural(y.outbox, 'CRM update') + ' waiting');
+  if (y.pending) parts.push(plural(y.pending, 'artist upload') + ' waiting to move into the media library');
+  if (y.published) parts.push('Public catalog updated ' + ago(y.published));
+  if (y.lastError) parts.push('<span style="color:var(--red-hi)">Last problem: ' + esc(y.lastError) + '</span>');
+  return parts.join(' · ');
 }
 
 /* ---------- modals: forms ---------- */
@@ -1455,6 +1475,7 @@ async function saveTrack(f) {
     let audio = prev.audio || (sub && sub.audio) || null, dur = prev.dur || (sub && sub.dur) || 0, peaks = prev.peaks || (sub && sub.peaks) || [], art = prev.art || (sub && sub.art) || null;
     const af = $('#t-audio') && $('#t-audio').files[0];
     if (af) { const r = await prepareAudio(af, pr); pr('Uploading…', 80); audio = await uploadAsset(r.blob, r.type); dur = r.dur || dur; peaks = r.peaks.length ? r.peaks : peaks; }
+    if (S.assets && S.assets.resolve && /^p_/.test(String(audio || '') + String(art || ''))) { pr('Moving it into the station library…', 84); audio = await S.assets.resolve(audio); art = await S.assets.resolve(art); }
     if (!blob(audio)) throw {code:'need_audio'};
     if (!dur) dur = await probeDuration(blob(audio));
     const imf = $('#t-art') && $('#t-art').files[0];
@@ -1724,6 +1745,13 @@ document.addEventListener('submit', async e => {
     const contact = clip($('#st-contact').value, 120); if (contact && !EMAIL_RE.test(contact)) { toast('Check the contact email.'); return; }
     const base = {...S.config}; delete base.id;
     try { await S.db.doc('station/config').set({...base, contact, links, updatedAt:Date.now()}); toast('Settings saved.', 'ok'); } catch (er) { toast(errMsg(er)); }
+  }
+  if (f.id === 'ghl-form') {
+    const loc = $('#ghl-loc').value.trim(), tok = $('#ghl-token').value.trim();
+    if (!/^[A-Za-z0-9]{10,40}$/.test(loc) || tok.length < 20) { toast('Add the location ID and the private integration token.'); return; }
+    const b = f.querySelector('[type=submit]'); b.disabled = true;
+    try { await window.claude.ghlConnect(tok, loc); $('#ghl-token').value = ''; toast('GoHighLevel is connected.', 'ok'); } catch (er) { toast(errMsg(er)); }
+    b.disabled = false; const g = $('#ghl-status'); if (g) g.innerHTML = ghlStatus();
   }
   if (f.id === 'tick-form') { const v = $('#tick-text').value; if (clip(v, 200)) { addWire(v); $('#tick-text').value = ''; } }
   if (f.id === 'mic-form') {
