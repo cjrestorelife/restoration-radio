@@ -130,10 +130,12 @@ The app only sends these events when `ghlWebhook` is filled in. Leave it as `""`
 
 ## Updating the app later
 
-1. Change `app.js` / `app.css` / `standalone/rr-platform.js`.
-2. Run `node standalone/build.js`. Use `RR_VERSION=1.0.1 node standalone/build.js` for a new version.
-3. Commit, then tag the release, for example `v1.0.1`.
-4. In the GHL snippet, change `@v1.0.0` to the new tag. Pinned versions mean a half-finished change never reaches listeners.
+1. Change `app.js`, `app.css` or `standalone/rr-platform.js`.
+2. Commit and push.
+3. Run `node standalone/build.js`. It writes the snippet pinned to that commit.
+4. Paste the new `<script src=...@<commit>/...>` line into the GHL Code element.
+
+Pinning to a commit means a half-finished change never reaches listeners.
 
 ## What's different from the Claude version
 

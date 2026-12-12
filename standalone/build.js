@@ -9,6 +9,10 @@ const body = html.slice(html.indexOf('<body>') + 6, html.indexOf('<script src="a
 const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
 const platform = fs.readFileSync(path.join(__dirname, 'rr-platform.js'), 'utf8');
 const pkg = {version: process.env.RR_VERSION || '1.0.0'};
+// The GHL snippet pins the app to an exact commit (jsDelivr serves gh/<owner>/<repo>@<commit>), so a later
+// change never reaches listeners until the snippet is updated. Defaults to the current commit.
+let REF = process.env.RR_REF || '';
+if (!REF) { try { REF = require('child_process').execSync('git rev-parse HEAD', {cwd: __dirname}).toString().trim(); } catch (e) { REF = 'v' + pkg.version; } }
 
 const shell = `/* Restoration Radio ${pkg.version} · radio.restorationrecords.net · a DBA of Restoration Media Group */
 (function () {
@@ -63,7 +67,7 @@ const cfgTpl = `<script>
 </script>`;
 fs.writeFileSync(path.join(OUT, 'ghl-snippet.html'), `<!-- Restoration Radio: paste this whole block into ONE "Custom Code" element on a blank GoHighLevel page. -->
 ${cfgTpl}
-<script src="https://cdn.jsdelivr.net/gh/cjrestorelife/restoration-radio@v${pkg.version}/standalone/dist/rr.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/cjrestorelife/restoration-radio@${REF}/standalone/dist/rr.js"></script>
 `);
 fs.writeFileSync(path.join(OUT, 'index.html'), `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Restoration Radio</title>
