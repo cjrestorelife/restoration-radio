@@ -115,6 +115,21 @@ with sync_playwright() as p:
     up = [c for c in ghl_calls if 'upload-file' in c['url']]
     check(len(up) == 3, f'3 GHL media uploads so far ({len(up)})')
 
+    # bulk upload: two files, artist from file name
+    booth.click('[data-act=ctab][data-v=library]'); booth.wait_for_timeout(400)
+    booth.click('[data-act=bulk-up] >> nth=0'); booth.wait_for_timeout(400)
+    booth.set_input_files('#b-files', [str(ROOT / 'fx/Grace Notes - Morning Light.m4a'), str(ROOT / 'fx/03 Kingdom Come.m4a')])
+    booth.wait_for_timeout(300)
+    check('Upload 2 songs' in booth.inner_text('#b-go'), 'Bulk list shows 2 songs: ' + booth.inner_text('#b-list').replace(chr(10), ' | '))
+    booth.click('#b-go'); booth.wait_for_timeout(7000)
+    check('Done: 2 songs added' in booth.inner_text('#b-go'), 'Bulk upload finished: ' + booth.inner_text('#b-go'))
+    db = booth.evaluate("() => JSON.parse(localStorage.mockdb)")
+    trs = {v['title']: v for k, v in db.items() if k.startswith('tracks/')}
+    arts = {k: v['name'] for k, v in db.items() if k.startswith('artists/')}
+    check('Morning Light' in trs and arts.get('artists/' + trs['Morning Light']['aid']) == 'Grace Notes', 'Artist taken from file name and created')
+    check('Kingdom Come' in trs and arts.get('artists/' + trs['Kingdom Come']['aid']) == 'Restoration Records', 'Track number stripped; no-artist file goes to Restoration Records')
+    check(all(t['audio'].startswith('https://media.test/') and t['dur'] > 55 for t in trs.values()), 'Bulk songs stored in GHL media with durations')
+    booth.click('[data-act=close-modal] >> nth=0'); booth.wait_for_timeout(300)
     booth.wait_for_timeout(5500)  # catalog bundle debounce
     meta = booth.evaluate("() => JSON.parse(localStorage.mockdb)['pub/meta']")
     check(meta and meta['n'] == 1, f'Public catalog bundle published: {meta and {k: meta[k] for k in ("n","size")}}')
@@ -180,7 +195,7 @@ with sync_playwright() as p:
     booth.click('#track-form [type=submit]'); booth.wait_for_timeout(3000)
     db = booth.evaluate("() => JSON.parse(localStorage.mockdb)")
     trs = [v for k, v in db.items() if k.startswith('tracks/')]
-    check(len(trs) == 2 and all(t['audio'].startswith('https://media.test/') for t in trs), 'Approved song is on the station with a GHL media URL')
+    check(len(trs) == 4 and all(t['audio'].startswith('https://media.test/') for t in trs), 'Approved song is on the station with a GHL media URL')
     booth.wait_for_timeout(8000)
     db = booth.evaluate("() => JSON.parse(localStorage.mockdb)")
     ups = [c['json'] for c in ghl_calls if 'contacts/upsert' in c['url']]

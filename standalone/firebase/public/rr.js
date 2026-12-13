@@ -1875,9 +1875,9 @@ function cSubs() {
 function cLibrary() {
   const ap = [...S.tracks.values()].sort((a, b) => (b.approvedAt || 0) - (a.approvedAt || 0));
   const rq = new Map(); for (const r of S.reqs) for (const i of r.items) rq.set(i.tid, (rq.get(i.tid) || 0) + 1);
-  return `<div class="card"><div class="card-h"><h2>Station library</h2><button class="btn red sm" data-act="add-track">${icon('plus')}Add an in-house song</button></div>
+  return `<div class="card"><div class="card-h"><h2>Station library</h2><div class="row"><button class="btn ghost sm" data-act="add-track">${icon('plus')}Add one song</button><button class="btn red sm" data-act="bulk-up">${icon('upload')}Upload songs</button></div></div>
     ${ap.length ? `<div class="scroll"><table class="t stack"><thead><tr><th>Song</th><th>Artist</th><th>Rotation</th><th>Tags</th><th class="num">Saves</th><th class="num">Requests</th><th></th></tr></thead><tbody>${ap.map(t => `<tr><td data-l="Song"><div class="row" style="flex-wrap:nowrap">${artHTML(t.art, 'mini-art')}<span><b>${esc(t.title)}</b><br><span class="muted small">${mmss(durOf(t))}${t.inside ? ' \u00b7 facility-cleared' : ''}</span></span></div></td><td data-l="Artist">${esc(artistName(t))}</td><td data-l="Rotation">${t.hidden ? 'Paused' : ['', 'Light', 'Medium', 'Heavy'][+t.weight || 2] || 'Medium'}${t.fresh ? ' \u00b7 fresh' : ''}</td><td data-l="Tags">${esc((t.tags || []).join(', '))}</td><td class="num" data-l="Saves">${num(likeCount(t.id))}</td><td class="num" data-l="Requests">${num(rq.get(t.id) || 0)}</td><td><div class="row" style="flex-wrap:nowrap">${playable(t) ? `<button class="btn ghost sm" data-act="lib-next" data-id="${esc(t.id)}">Play next</button>` : ''}<button class="btn ghost sm" data-act="edit-track" data-id="${esc(t.id)}">${icon('edit')}Edit</button></div></td></tr>`).join('')}</tbody></table></div>`
-    : '<div class="empty"><h3>No songs yet</h3><p>Add in-house music directly, or approve submissions.</p></div>'}</div>`;
+    : '<div class="empty"><h3>No songs yet</h3><p>Press Upload songs to add a whole folder of music at once, or approve submissions.</p><button class="btn red" data-act="bulk-up">' + icon('upload') + 'Upload songs</button></div>'}</div>`;
 }
 function cArtists() {
   const list = [...S.artists.values()].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -2000,6 +2000,78 @@ function trackModal(id, sub) {
 }
 function subTags(s) { const t = []; if (s.genre === 'Spoken Word') t.push('spoken'); if (s.genre === 'Testimony / Sermon') t.push('testimony'); if (s.fresh) t.push('bible-beats'); return t; }
 const waitTrack = id => new Promise(res => { const t0 = Date.now(); const f = () => S.tracks.has(id) || Date.now() - t0 > 4000 ? res() : setTimeout(f, 100); f(); });
+/* ---------- bulk upload: many songs at once, straight into the station ---------- */
+const AUDIO_ACCEPT = 'audio/*,.mp3,.m4a,.mp4,.wav,.flac,.aif,.aiff,.ogg,.webm';
+function bulkModal() {
+  if (!S.assets) { toast('Sign in as a Booth member to upload.'); return; }
+  const y = window.RR_SYNC;
+  if (y && !y.connected) {
+    openModal('Upload songs', `<div class="stack"><p class="lede" style="margin:0">One step first: connect GoHighLevel. Songs and cover art are stored in the Restoration Records media library, so the Booth needs its key once. After that, uploading is just this button.</p>
+      <ol class="small" style="margin:0;padding-left:22px;line-height:1.7"><li>In GoHighLevel\u2019s Restoration Records sub-account, open Settings \u2192 Private Integrations \u2192 Restoration Radio and copy its key (rotate it if you didn\u2019t save it).</li><li>Paste it in The Booth \u2192 Settings \u2192 GoHighLevel connection, with the location ID, and press Connect.</li></ol>
+      <div class="mfoot"><span class="sp"></span><button type="button" class="btn ghost" data-act="close-modal">Not now</button><button type="button" class="btn red" data-act="to-settings">${icon('gear')}Open Settings</button></div></div>`);
+    return;
+  }
+  const opts = [...S.artists.values()].sort((a, b) => (a.name || '').localeCompare(b.name || '')).map(a => `<option value="${esc(a.id)}">${esc(a.name || 'Unnamed')}</option>`).join('');
+  openModal('Upload songs', `<form id="bulk-form" class="stack">
+    <label class="drop big" for="b-files">${icon('upload')}<b>Choose or drop your songs</b><span>Pick as many as you like \u00b7 MP3, WAV, M4A, FLAC or AIFF</span></label><input type="file" id="b-files" accept="${AUDIO_ACCEPT}" multiple hidden>
+    <div id="b-list" class="stack" style="gap:6px"></div>
+    <div class="fgrid">
+      <div class="field"><label for="b-aid">Artist</label><select class="inp" id="b-aid"><option value="__file">From each file name (Artist - Title)</option>${opts}</select><span class="hint">Or type a new artist below.</span></div>
+      <div class="field"><label for="b-new">New in-house artist</label><input class="inp" id="b-new" maxlength="80" placeholder="Leave empty to use the choice above"></div>
+      <div class="field"><label for="b-genre">Genre</label><select class="inp" id="b-genre">${GENRES.map(g => `<option>${esc(g)}</option>`).join('')}</select></div>
+      <div class="field"><label for="b-weight">Rotation weight</label><select class="inp" id="b-weight"><option value="1">Light</option><option value="2" selected>Medium</option><option value="3">Heavy</option></select></div>
+      <div class="field full"><label for="b-tags">Tags</label><input class="inp" id="b-tags" maxlength="200" placeholder="bible-beats, spoken, testimony"><span class="hint">Shows with a tag play these songs during their slot.</span></div>
+      <div class="field full"><span class="lbl">Cover art for all of them (optional)</span><label class="drop" for="b-art">${icon('upload')}<b>Choose cover art</b><span>Square JPG or PNG</span></label><input type="file" id="b-art" accept="image/png,image/jpeg,image/webp" hidden></div>
+    </div>
+    <p class="small muted" style="margin:0">Songs go on the station as soon as each one finishes. You can fix any title, artist or art later with Edit. Keep this window open until it says done.</p>
+    <div class="mfoot"><span class="sp"></span><button type="button" class="btn ghost" data-act="close-modal">Close</button><button class="btn red" type="submit" id="b-go" disabled>${icon('upload')}Upload</button></div></form>`, {wide:true});
+}
+function bulkName(file) {
+  let n = (file.name || 'Untitled').replace(/\.[a-z0-9]{2,5}$/i, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  n = n.replace(/^\(?\d{1,3}\)?\s*[-.)]?\s+/, '');
+  const m = n.split(/\s+[-\u2013\u2014]\s+/);
+  return m.length > 1 ? {artist:m[0].trim(), title:m.slice(1).join(' - ').trim()} : {artist:'', title:n};
+}
+function bulkList() {
+  const inp = $('#b-files'), box = $('#b-list'), go = $('#b-go'); if (!inp || !box) return;
+  const files = [...inp.files];
+  box.innerHTML = files.map((f, i) => { const nm = bulkName(f); return `<div class="row b-row" id="b-r${i}" style="justify-content:space-between;gap:12px;padding:8px 12px;border-radius:10px;background:color-mix(in srgb, currentColor 6%, transparent)"><span><b>${esc(clip(nm.title, 120))}</b>${nm.artist ? `<span class="muted small"> \u00b7 ${esc(nm.artist)}</span>` : ''}<span class="muted small"> \u00b7 ${(f.size / 1048576).toFixed(1)} MB</span></span><span class="small muted b-st">Ready</span></div>`; }).join('');
+  if (go) { go.disabled = !files.length; go.lastChild.textContent = files.length ? 'Upload ' + plural(files.length, 'song') : 'Upload'; }
+}
+async function bulkUpload(f) {
+  const files = [...$('#b-files').files]; if (!files.length) return;
+  const go = $('#b-go'); go.disabled = true; $$('#bulk-form input, #bulk-form select').forEach(x => x.disabled = true);
+  const pick = $('#b-aid').value, newName = clip($('#b-new').value, 80).trim(), genre = $('#b-genre').value, weight = +$('#b-weight').value || 2;
+  const tags = [...new Set($('#b-tags').value.split(',').map(x => x.trim().toLowerCase().replace(/[^a-z0-9-]/g, '')).filter(Boolean))].slice(0, 12);
+  const byName = new Map([...S.artists.values()].map(a => [(a.name || '').trim().toLowerCase(), a.id]));
+  const ensureArtist = async (name) => {
+    const k = name.trim().toLowerCase(); if (byName.has(k)) return byName.get(k);
+    const id = 'a-' + rid(); const now = Date.now();
+    await S.db.collection('artists').doc(id).set({name:clip(name, 80), city:'', genre, email:'', bio:'', social:{}, support:null, photo:null, inHouse:true, createdAt:now, updatedAt:now});
+    byName.set(k, id); return id;
+  };
+  const st = (i, text, cls) => { const r = $('#b-r' + i); if (!r) return; const e = r.querySelector('.b-st'); e.textContent = text; e.style.color = cls === 'ok' ? 'var(--ok,#3fb950)' : cls === 'bad' ? 'var(--red-hi)' : ''; };
+  let art = null, done = 0, bad = 0;
+  try { const af = $('#b-art').files[0]; if (af) { go.lastChild.textContent = 'Uploading cover art\u2026'; art = await uploadAsset(await prepareImage(af), 'image/jpeg'); } }
+  catch (e) { toast('The cover art didn\u2019t upload (' + errMsg(e) + '). The songs go up without it.'); }
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i], nm = bulkName(file);
+    go.lastChild.textContent = 'Uploading ' + (i + 1) + ' of ' + files.length + '\u2026';
+    try {
+      const aid = newName ? await ensureArtist(newName) : pick === '__file' ? await ensureArtist(nm.artist || 'Restoration Records') : pick;
+      const r = await prepareAudio(file, (t, p) => st(i, t.replace('\u2026', '') + ' ' + p + '%'));
+      st(i, 'Uploading\u2026');
+      const audio = await uploadAsset(r.blob, r.type);
+      const dur = r.dur || await probeDuration(blob(audio));
+      const now = Date.now();
+      await S.db.collection('tracks').doc('t-' + rid()).set({title:clip(nm.title, 120) || 'Untitled', aid, feat:'', genre, year:'', weight, tags, story:'', credits:'', links:{}, audio, art, dur, peaks:r.peaks || [],
+        fresh:false, inside:false, hidden:false, approvedAt:now, updatedAt:now});
+      done++; st(i, 'On the station', 'ok');
+    } catch (e) { bad++; st(i, errMsg(e), 'bad'); }
+  }
+  go.lastChild.textContent = bad ? plural(done, 'song') + ' added \u00b7 ' + bad + ' didn\u2019t' : 'Done: ' + plural(done, 'song') + ' added';
+  toast(bad ? plural(done, 'song') + ' added. ' + plural(bad, 'file') + ' didn\u2019t upload; see the list.' : plural(done, 'song') + ' added to the station.', bad ? '' : 'ok');
+}
 async function saveTrack(f) {
   const mode = f.dataset.mode; const id = f.dataset.id || ('t-' + rid()); const prev = mode === 'edit' ? (S.tracks.get(id) || {}) : {};
   const sub = mode === 'approve' ? findSub(f.dataset.uid, id) : null;
@@ -2158,6 +2230,8 @@ const ACT = {
   ctab:el => { S.ctab = el.dataset.v; if (S.route !== 'control') go('control'); else renderControl(); },
   subfilter:el => { S.subFilter = el.dataset.v; renderControl(); },
   'edit-artist':el => artistModal(el.dataset.id || ''),
+  'bulk-up':() => bulkModal(),
+  'to-settings':() => { closeModal(); S.ctab = 'station'; if (S.route !== 'control') go('control'); else renderControl(); },
   'add-track':() => { if (!S.artists.size) { toast('Add an artist first.'); artistModal(''); return; } trackModal(null); },
   'edit-track':el => trackModal(el.dataset.id),
   'remove-track':el => { const t = S.tracks.get(el.dataset.id); if (!t) return; openModal('Remove this song?', `<p class="lede" style="margin:0">\u201c${esc(t.title)}\u201d leaves the station, the program log and the artist\u2019s page. Comments and saves stay. To take it off air for a while instead, use Pause from the station.</p><div class="mfoot"><button class="btn ghost" data-act="close-modal">Keep it</button><button class="btn red" data-act="remove-track-yes" data-id="${esc(t.id)}">${icon('trash')}Remove song</button></div>`); },
@@ -2223,12 +2297,13 @@ document.addEventListener('change', e => {
   const id = e.target.id;
   if (id === 'set-dj') { S.autoDJ = e.target.checked; lsSet('rr.dj', S.autoDJ ? '1' : '0'); }
   if (id === 'set-fac') { S.facility = e.target.checked; lsSet('rr.fac', S.facility ? '1' : '0'); applyFacility(); cycCache.clear(); S.onAir = onAir(); if (P.mode === 'live') syncLive(true); renderView(false); }
-  if (['s-audio','s-art','t-audio','t-art','a-photo'].includes(id)) { const f = e.target.files[0]; const lab = $(`label[for=${id}]`); if (f && lab) { lab.classList.add('has'); lab.querySelector('b').textContent = f.name; lab.querySelector('span').textContent = (f.size / 1048576).toFixed(1) + ' MB \u00b7 ready'; } }
+  if (id === 'b-files') bulkList();
+  if (['s-audio','s-art','t-audio','t-art','a-photo','b-art'].includes(id)) { const f = e.target.files[0]; const lab = $(`label[for=${id}]`); if (f && lab) { lab.classList.add('has'); lab.querySelector('b').textContent = f.name; lab.querySelector('span').textContent = (f.size / 1048576).toFixed(1) + ' MB \u00b7 ready'; } }
 });
 for (const ev of ['dragover','dragleave','drop']) document.addEventListener(ev, e => {
   const lab = e.target.closest && e.target.closest('label.drop'); if (!lab) return; e.preventDefault();
   lab.classList.toggle('over', ev === 'dragover');
-  if (ev === 'drop' && e.dataTransfer.files.length) { const inp = $('#' + lab.htmlFor); const dt = new DataTransfer(); dt.items.add(e.dataTransfer.files[0]); inp.files = dt.files; inp.dispatchEvent(new Event('change', {bubbles:true})); }
+  if (ev === 'drop' && e.dataTransfer.files.length) { const inp = $('#' + lab.htmlFor); const dt = new DataTransfer(); for (const fl of inp.multiple ? e.dataTransfer.files : [e.dataTransfer.files[0]]) dt.items.add(fl); inp.files = dt.files; inp.dispatchEvent(new Event('change', {bubbles:true})); }
 });
 /* program log: drag a row onto another to move it there */
 let dragK = null;
@@ -2255,6 +2330,7 @@ document.addEventListener('submit', async e => {
   }
   if (f.id === 'artist-form') saveArtist(f);
   if (f.id === 'track-form') saveTrack(f);
+  if (f.id === 'bulk-form') bulkUpload(f);
   if (f.id === 'sub-form') submitSong(f);
   if (f.id === 'decide-form') { const b = f.querySelector('[type=submit]'); b.disabled = true; try { await updateSub(f.dataset.uid, f.dataset.sid, {status:f.dataset.v, note:clip($('#d-note').value, 300)}); crmDecision(findSub(f.dataset.uid, f.dataset.sid), f.dataset.v, clip($('#d-note').value, 300)); closeModal(); toast('Decision sent.', 'ok'); } catch (er) { b.disabled = false; toast(errMsg(er)); } }
   if (f.id === 'show-form') {
