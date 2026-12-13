@@ -510,6 +510,7 @@ async function prepareAudio(file, onp) {
   let out, type;
   if ((/\.webm$/.test(n) || /webm/.test(ty)) && file.size <= 32 * 1048576) { out = file; type = 'video/webm'; }
   else if ((/\.(m4a|mp4)$/.test(n) || /(mp4|m4a)/.test(ty)) && file.size <= 32 * 1048576) { out = file; type = 'video/mp4'; }
+  else if ((/\.mp3$/.test(n) || /(mpeg|mp3)/.test(ty)) && file.size <= 25 * 1048576) { out = file; type = 'audio/mpeg'; }
   else {
     onp('Preparing it for broadcast…', 12);
     const mb = await import(MB_URL);

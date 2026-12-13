@@ -319,14 +319,32 @@
       return r.text().then(function (t) { var j = null; try { j = t ? JSON.parse(t) : {}; } catch (e) { j = {raw: t}; } if (!r.ok) throw {code: r.status === 401 || r.status === 403 ? 'ghl_auth' : 'ghl_error', status: r.status, message: (j && (j.message || j.error)) || ('HTTP ' + r.status)}; return j; });
     });
   }
+  /* GoHighLevel checks a file's type against its name, and takes some audio labels and not others, so a
+     converted song is offered under each label it may accept, in turn. The one that works is remembered. */
+  var LABELS = {mp4: [['audio/mp4', 'm4a'], ['video/mp4', 'mp4'], ['audio/x-m4a', 'm4a'], ['audio/aac', 'm4a']], webm: [['audio/webm', 'webm'], ['video/webm', 'webm']],
+    mpeg: [['audio/mpeg', 'mp3']], wav: [['audio/wav', 'wav'], ['audio/x-wav', 'wav']]};
+  var goodLabel = {};
   async function ghlUpload(blob, name) {
     if (blob.size > MAX_FILE) throw {code: 'too_large'};
-    var fd = new FormData(); fd.append('file', blob, name); fd.append('name', name);
-    if (ghl.folder) fd.append('parentId', ghl.folder);
-    var j = await ghlFetch('/medias/upload-file', {method: 'POST', body: fd});
-    var url = j.url || (j.file && j.file.url) || j.fileUrl;
-    if (!url) throw {code: 'ghl_error', message: 'No file URL came back'};
-    return url;
+    var t = String(blob.type || ''), ext = (name.split('.').pop() || '').toLowerCase();
+    var fam = /webm/.test(t) ? 'webm' : /mp4|m4a|aac/.test(t) ? 'mp4' : /mpeg|mp3/.test(t) ? 'mpeg' : /wav/.test(t) ? 'wav' :
+      !t && /^(m4a|mp4)$/.test(ext) ? 'mp4' : !t && ext === 'webm' ? 'webm' : !t && ext === 'mp3' ? 'mpeg' : !t && ext === 'wav' ? 'wav' : '';
+    var tries = fam ? LABELS[fam].slice() : [[t, name.split('.').pop()]];
+    if (goodLabel[fam] != null) tries.unshift(tries.splice(goodLabel[fam], 1)[0]);
+    var stem = name.replace(/\.[a-z0-9]+$/i, ''), last = null;
+    for (var i = 0; i < tries.length; i++) {
+      var lab = tries[i], file = new File([blob], stem + '.' + lab[1], {type: lab[0]});
+      var fd = new FormData(); fd.append('file', file, file.name); fd.append('name', file.name);
+      if (ghl.folder) fd.append('parentId', ghl.folder);
+      try {
+        var j = await ghlFetch('/medias/upload-file', {method: 'POST', body: fd});
+        var url = j.url || (j.file && j.file.url) || j.fileUrl;
+        if (!url) throw {code: 'ghl_error', message: 'No file URL came back'};
+        if (fam) goodLabel[fam] = LABELS[fam].findIndex(function (x) { return x[0] === lab[0] && x[1] === lab[1]; });
+        return url;
+      } catch (e) { last = e; if (!(e && e.code === 'ghl_error' && /type|format|extension|mime/i.test(String(e.message || '')))) throw e; }
+    }
+    throw last;
   }
   var extOf = function (type) { return /mp4|m4a/.test(type) ? 'm4a' : /webm/.test(type) ? 'webm' : /mpeg|mp3/.test(type) ? 'mp3' : /wav/.test(type) ? 'wav' : /png/.test(type) ? 'png' : /webp/.test(type) ? 'webp' : /jpe?g/.test(type) ? 'jpg' : 'bin'; };
 
@@ -402,11 +420,13 @@
   /* ---------- Booth workers: GHL token, pending uploads, CRM outbox, catalog bundle ---------- */
   function startBoothWorkers(K) {
     var F = K.F, fs = K.fs;
+    var seen = null;
     F.onSnapshot(F.doc(fs, 'secret/ghl'), function (s) {
       var v = s.exists() ? s.data() : {};
-      var was = ghl.token; ghl.token = String(v.token || ''); ghl.loc = String(v.locationId || ''); ghl.folder = String(v.folderId || '');
+      var tok = String(v.token || ''), changed = tok !== seen; seen = tok;
+      ghl.token = tok; ghl.loc = String(v.locationId || ''); ghl.folder = String(v.folderId || '');
       SYNC.connected = !!(ghl.token && ghl.loc);
-      if (SYNC.connected && ghl.token !== was) { SYNC.lastError = ''; drainOutbox(); drainPending(); }
+      if (SYNC.connected && changed) { SYNC.lastError = ''; drainOutbox(); drainPending(); }
       poke();
     }, function () {});
     /* pending artist uploads -> GoHighLevel media */
@@ -1048,6 +1068,7 @@ async function prepareAudio(file, onp) {
   let out, type;
   if ((/\.webm$/.test(n) || /webm/.test(ty)) && file.size <= 32 * 1048576) { out = file; type = 'video/webm'; }
   else if ((/\.(m4a|mp4)$/.test(n) || /(mp4|m4a)/.test(ty)) && file.size <= 32 * 1048576) { out = file; type = 'video/mp4'; }
+  else if ((/\.mp3$/.test(n) || /(mpeg|mp3)/.test(ty)) && file.size <= 25 * 1048576) { out = file; type = 'audio/mpeg'; }
   else {
     onp('Preparing it for broadcast\u2026', 12);
     const mb = await import(MB_URL);
