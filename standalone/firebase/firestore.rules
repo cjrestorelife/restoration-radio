@@ -78,5 +78,28 @@ service cloud.firestore {
       }
     }
     match /media_moved/{pid} { allow read, write: if isAdmin(); }
+
+    // Artist direct licenses (e-signed in Submit music). The signer creates one, it can never be edited or deleted,
+    // and only the signer and the Booth team can read it. The signer may add a take-down once; the Booth may only
+    // record that it handled it.
+    match /licenses/{lid} {
+      function L() { return request.resource.data; }
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn() && L().uid == request.auth.uid
+        && L().email == email()
+        && L().v is string && L().sid is string && L().title is string
+        && L().legalName is string && L().legalName.size() > 2 && L().legalName.size() <= 120
+        && L().signedName is string && L().signedName.size() > 2 && L().signedName.size() <= 120
+        && L().signedAt is number && L().signedAt > request.time.toMillis() - 900000 && L().signedAt < request.time.toMillis() + 900000
+        && L().scope.radio == true
+        && L().master in ['self', 'company'] && L().samples in ['none', 'cleared']
+        && L().comp in ['solo', 'all', 'partial', 'cover']
+        && (L().minor == false || (L().guardian.ok == true && L().guardian.name is string && L().guardian.email is string))
+        && !('revokedAt' in L()) && !('booth' in L());
+      allow update: if (signedIn() && resource.data.uid == request.auth.uid && !('revokedAt' in resource.data)
+          && L().diff(resource.data).affectedKeys().hasOnly(['revokedAt', 'revokeNote']) && L().revokedAt is number)
+        || (isAdmin() && L().diff(resource.data).affectedKeys().hasOnly(['booth']));
+      allow delete: if false;
+    }
   }
 }

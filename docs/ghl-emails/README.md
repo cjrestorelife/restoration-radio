@@ -1,25 +1,27 @@
-# GoHighLevel email templates for Restoration Radio
+# GoHighLevel emails for Restoration Radio
 
-Used by the "Radio -> CRM" workflow, on the `song_decision` branch.
+Sent from **radio@restorationrecords.net** by workflows in the Restoration Records sub-account. Each workflow starts
+on **Contact Tag → Tag added** for one event tag. The Booth browser removes and re-adds the event tag every time, so
+the same artist gets an email for every song, not just the first. Turn on **Allow re-entry** in each workflow's settings.
 
-| File | Send when `decision` is | Subject |
-|---|---|---|
-| approved.html | Approved | "{{inboundWebhookRequest.song_title}}" is on Restoration Radio |
-| changes.html | Changes requested | A quick note about "{{inboundWebhookRequest.song_title}}" |
-| not-selected.html | Not selected | About your Restoration Radio submission |
+| Template (Marketing → Emails → Templates) | File | Workflow trigger tag | Subject |
+|---|---|---|---|
+| Radio · Song received | submitted.html | `radio-submitted` | We got "{{contact.radio_song_title}}" |
+| Radio · License copy | license-copy.html | `radio-license-signed` | Your Restoration Radio license for "{{contact.radio_song_title}}" |
+| Radio · Guardian copy | guardian-copy.html | `radio-guardian-copy` | Copy of the Restoration Radio license you signed with {{contact.radio_artist_name}} |
+| Radio · Approved | approved.html | `radio-approved` | "{{contact.radio_song_title}}" is on Restoration Radio |
+| Radio · Changes requested | changes.html | `radio-changes-requested` | A quick note about "{{contact.radio_song_title}}" |
+| Radio · Not selected | not-selected.html | `radio-not-selected` | About your Restoration Radio submission |
+| Radio · Take-down | take-down.html | `radio-license-revoked` | "{{contact.radio_song_title}}" is coming off Restoration Radio |
 
-**How to add them in GHL**
-1. Go to Marketing -> Emails -> Templates -> New -> Code editor (HTML).
-2. Paste the file and save it with the name shown above.
-3. In the workflow, use If/Else on `decision`, then a Send Email action that uses the matching template.
+**Merge fields** are contact custom fields the app fills in just before it adds the tag:
+`{{contact.radio_song_title}}`, `{{contact.radio_artist_name}}`, `{{contact.radio_decision}}`,
+`{{contact.radio_station_note}}`, `{{contact.radio_license_id}}`, `{{contact.radio_license_summary}}`.
+Create them once under Settings → Custom Fields (see docs/GHL-SETUP.md, Part 4).
 
-**Merge fields**
-- `{{inboundWebhookRequest.song_title}}` and `{{inboundWebhookRequest.note}}` come from the webhook sample.
-- Check the exact spelling in your account's merge-field picker under "Inbound Webhook" and adjust if it differs.
-- If the station leaves no note, the "From the station" line shows empty. Add an If/Else on `note` if you want to hide it.
+**Booth notifications** (internal email to radio@restorationrecords.net) on:
+- `radio-submitted`: "New song to review: {{contact.radio_song_title}} by {{contact.radio_artist_name}}. Open The Booth: https://radio.restorationrecords.net/#control"
+- `radio-license-revoked`: "Take-down: {{contact.radio_artist_name}} ended the license for {{contact.radio_song_title}}. The Booth removes it automatically while a Booth tab is open."
 
-**Internal notifications (Booth team)**
-- New artist: "New artist on Restoration Radio: {{inboundWebhookRequest.artist_name}} ({{contact.email}})"
-- New song: "New song to review: {{inboundWebhookRequest.song_title}} by {{inboundWebhookRequest.artist_name}}. Open The Booth: https://radio.restorationrecords.net/#control"
-
-CJ approves these templates before the workflow is published.
+Sticky tags (no workflow): `radio`, `radio-listener`, `radio-artist`, `radio-guardian`, `radio-minor-guardian`,
+`radio-label-interest` (wants to talk about a deal: follow up personally), `radio-needs-pro`.

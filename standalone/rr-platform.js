@@ -52,8 +52,9 @@
   var outboxQ = [];
   window.RR_CRM = function (kind, data) {
     var item = {kind: String(kind), data: {}, ts: Date.now(), page: location.href.split('#')[0]};
-    Object.keys(data || {}).forEach(function (k) { var v = data[k]; if (v !== undefined && v !== null && v !== '') item.data[k] = String(v).slice(0, 1000); });
-    if (kind === 'song_decision') { item.email = String((data && data.email) || '').toLowerCase(); item.name = String((data && data.full_name) || ''); }
+    Object.keys(data || {}).forEach(function (k) { var v = data[k]; if (v !== undefined && v !== null && v !== '') item.data[k] = String(v).slice(0, k === 'license_summary' ? 3000 : 1000); });
+    /* events about someone else (the artist a decision is for, a parent or guardian's copy) carry their own email */
+    if (kind === 'song_decision' || kind === 'license_guardian') { item.email = String((data && data.email) || '').toLowerCase(); item.name = String((data && data.full_name) || ''); }
     else { item.email = acct.email; item.name = acct.name; }
     if (!item.email) return; /* a contact needs an email */
     outboxQ.push(item); flushOutbox();
@@ -432,20 +433,62 @@
         }
       } finally { boxBusy = false; poke(); }
     }
-    var TAGS = {listener_signup: ['radio', 'radio-listener'], artist_profile: ['radio', 'radio-artist'], artist_updated: ['radio', 'radio-artist'], song_submitted: ['radio', 'radio-artist', 'radio-submitted']};
-    var LABEL = {listener_signup: 'Signed up on Restoration Radio', artist_profile: 'Created a Restoration Radio artist profile', artist_updated: 'Updated their Restoration Radio artist profile', song_submitted: 'Submitted a song to Restoration Radio', song_decision: 'Restoration Radio decision on a submitted song'};
+    /* Sticky tags describe the contact; event tags start GoHighLevel workflows ("Contact Tag added"). An event tag
+       is removed and added again every time, so a second approval or a second license still starts the workflow.
+       Tags go through the add-tags endpoint, never the upsert body, so a contact's other tags are never replaced. */
+    var TAGS = {listener_signup: ['radio', 'radio-listener'], artist_profile: ['radio', 'radio-artist'], artist_updated: ['radio', 'radio-artist'], song_submitted: ['radio', 'radio-artist'], song_decision: ['radio', 'radio-artist'],
+      license_signed: ['radio', 'radio-artist'], license_revoked: ['radio', 'radio-artist'], license_guardian: ['radio', 'radio-guardian']};
+    var LABEL = {listener_signup: 'Signed up on Restoration Radio', artist_profile: 'Created a Restoration Radio artist profile', artist_updated: 'Updated their Restoration Radio artist profile', song_submitted: 'Submitted a song to Restoration Radio', song_decision: 'Restoration Radio decision on a submitted song',
+      license_signed: 'Signed the Restoration Radio Artist Direct License', license_revoked: 'Took a song down and ended its Restoration Radio license', license_guardian: 'Parent or guardian copy of a Restoration Radio artist license'};
+    /* GoHighLevel contact custom fields the emails merge in, e.g. {{contact.radio_song_title}} */
+    var FIELDS = {song_title: 'radio_song_title', artist_name: 'radio_artist_name', decision: 'radio_decision', note: 'radio_station_note', license_id: 'radio_license_id', license_summary: 'radio_license_summary'};
+    function eventTags(v, d) {
+      switch (v.kind) {
+        case 'song_submitted': return ['radio-submitted'];
+        case 'song_decision': return [/approved/i.test(d.decision || '') ? 'radio-approved' : /changes/i.test(d.decision || '') ? 'radio-changes-requested' : 'radio-not-selected'];
+        case 'license_signed': return ['radio-license-signed'];
+        case 'license_revoked': return ['radio-license-revoked'];
+        case 'license_guardian': return ['radio-guardian-copy'];
+        default: return [];
+      }
+    }
+    var json = function (m, b) { return {method: m, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)}; };
+    var cfVals = function (r) { return ((r && r.contact && r.contact.customFields) || []).map(function (f) { return String(f.value != null ? f.value : f.fieldValue != null ? f.fieldValue : f.field_value || ''); }); };
+    async function upsert(body, cf) {
+      if (!cf.length) return ghlFetch('/contacts/upsert', json('POST', body));
+      /* custom fields are addressed by key; GoHighLevel accounts differ on the "contact." prefix, so learn which works once */
+      var modes = ghl.cfMode != null ? [ghl.cfMode] : ['', 'contact.'], last = null;
+      for (var m of modes) {
+        try {
+          var r = await ghlFetch('/contacts/upsert', json('POST', Object.assign({}, body, {customFields: cf.map(function (x) { return {key: m + x[0], field_value: x[1], fieldValue: x[1]}; })})));
+          last = r; var got = cfVals(r);
+          if (cf.some(function (x) { return got.indexOf(x[1]) >= 0; })) { ghl.cfMode = m; return r; }
+        } catch (e) { if (e && e.code === 'ghl_auth') throw e; }
+      }
+      if (!ghl.cfWarned) { ghl.cfWarned = true; console.warn('[rr] GoHighLevel custom fields not found: create them (see docs/GHL-SETUP.md)'); }
+      return last || ghlFetch('/contacts/upsert', json('POST', body));
+    }
+    var lastSent = {};
     async function sendToCrm(v) {
-      var d = v.data || {}, tags = (TAGS[v.kind] || ['radio']).slice();
-      if (v.kind === 'song_decision') tags.push(/approved/i.test(d.decision || '') ? 'radio-approved' : /changes/i.test(d.decision || '') ? 'radio-changes-requested' : 'radio-not-selected');
+      var d = v.data || {}, base = (TAGS[v.kind] || ['radio']).slice(), evt = eventTags(v, d);
+      if (v.kind === 'license_signed') { if (d.under_18 === 'yes') base.push('radio-minor-guardian'); if (d.label_interest === 'yes') base.push('radio-label-interest'); if (d.needs_pro_coverage === 'yes') base.push('radio-needs-pro'); }
+      /* give a workflow time to send one email before the same contact's fields change again */
+      var gap = Date.now() - (lastSent[v.email] || 0); if (evt.length && gap < 20000) await new Promise(function (r) { setTimeout(r, 20000 - gap); });
       var nm = String(v.name || '').trim(), sp = nm.split(/\s+/);
-      var body = {locationId: ghl.loc, email: v.email, tags: tags, source: 'Restoration Radio'};
+      var body = {locationId: ghl.loc, email: v.email, source: 'Restoration Radio'};
       if (nm) { body.name = nm; body.firstName = sp[0]; if (sp.length > 1) body.lastName = sp.slice(1).join(' '); }
       if (v.kind === 'artist_profile' || v.kind === 'artist_updated') { if (d.city) body.city = d.city; if (d.website) body.website = d.website; }
-      var r = await ghlFetch('/contacts/upsert', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      var cf = Object.keys(FIELDS).filter(function (k) { return d[k] != null && d[k] !== ''; }).map(function (k) { return [FIELDS[k], String(d[k])]; });
+      if (v.kind === 'song_decision' && !d.note) cf.push([FIELDS.note, '']);
+      var r = await upsert(body, cf);
       var cid = (r.contact && r.contact.id) || r.id; if (!cid) throw {code: 'ghl_error', message: 'No contact id came back'};
-      var lines = [LABEL[v.kind] || v.kind]; Object.keys(d).forEach(function (k) { if (k !== 'email' && k !== 'full_name') lines.push(k.replace(/_/g, ' ') + ': ' + d[k]); });
+      if (evt.length) await ghlFetch('/contacts/' + cid + '/tags', json('DELETE', {tags: evt})).catch(function () {});
+      await ghlFetch('/contacts/' + cid + '/tags', json('POST', {tags: base.concat(evt)}));
+      if (evt.length) lastSent[v.email] = Date.now();
+      var lines = [LABEL[v.kind] || v.kind]; Object.keys(d).forEach(function (k) { if (k !== 'email' && k !== 'full_name' && k !== 'license_summary') lines.push(k.replace(/_/g, ' ') + ': ' + d[k]); });
+      if (d.license_summary) lines.push('', d.license_summary);
       lines.push('When: ' + new Date(v.ts || Date.now()).toLocaleString('en-US', {timeZone: 'America/New_York'}) + ' ET');
-      if (v.kind !== 'listener_signup') await ghlFetch('/contacts/' + cid + '/notes', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({body: lines.join('\n')})});
+      if (v.kind !== 'listener_signup') await ghlFetch('/contacts/' + cid + '/notes', json('POST', {body: lines.join('\n')}));
     }
     /* the public catalog bundle */
     var src = {tracks: null, artists: null, shows: null, content: null, config: null, likes: null}, pubTimer = 0, lastHash = '';

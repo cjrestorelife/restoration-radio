@@ -15,9 +15,11 @@ No Firebase Cloud Storage (it needs the paid Blaze plan) and no GHL Inbound Webh
 - **Songs and art** go to GHL Media Storage. Booth uploads go straight there through the GHL API. Artist
   uploads wait in Firestore (`media_pending`, 1 MB chunks, 25 MB max) and the first Booth browser that is open
   moves them into GHL automatically and points everything at the new URL.
-- **CRM**: sign-ups, artist profiles, submissions and Booth decisions are queued in Firestore (`outbox`) and a
-  Booth browser upserts the contact in GHL (tags `radio`, `radio-listener`, `radio-artist`, `radio-submitted`,
-  `radio-approved`, `radio-changes-requested`, `radio-not-selected`) and adds a note with the details.
+- **CRM**: sign-ups, artist profiles, submissions, licenses, take-downs and Booth decisions are queued in Firestore
+  (`outbox`). A Booth browser upserts the contact in GHL, fills the `radio_*` custom fields, adds tags through the
+  add-tags endpoint (so other tags are never replaced) and writes a note. Event tags (`radio-submitted`,
+  `radio-license-signed`, `radio-guardian-copy`, `radio-approved`, `radio-changes-requested`, `radio-not-selected`,
+  `radio-license-revoked`) are removed and re-added each time so workflows fire for every song.
 - **Free quotas**: listeners read one bundled catalog (`pub/meta` + `pub/c0…`) that Booth browsers rebuild a few
   seconds after any change, so a visit costs about 6 reads. Tuned-in listeners write a heartbeat every 4 minutes
   and the listener count is one count query every 3 minutes. Firebase's free daily quota is 50,000 reads and
@@ -61,6 +63,32 @@ Google Cloud terms once (console.cloud.google.com) before it can create projects
    **Settings** → **GoHighLevel connection**: Location ID `WdmG8lzxq01EN5BqysRn` and the token → Connect.
    The token is stored in Firestore `secret/ghl`, readable only by the Booth team.
 3. The Booth → Shows → **Add the starter schedule**, then add in-house songs in Library or approve submissions.
+
+## Part 4: Artist licenses, emails and workflows (Restoration Records sub-account)
+
+Every submission comes with an e-signed **Artist Direct License** (see `docs/LICENSING.md`). Emails go out from
+**radio@restorationrecords.net** through GoHighLevel workflows that start on a tag the Booth adds.
+
+1. **Firestore rules**: paste the current `standalone/firebase/firestore.rules` into Firebase → Firestore → Rules and
+   Publish. It adds the `licenses` collection (create-only for the signer, private to the signer and the Booth).
+2. **Custom fields** (Settings → Custom Fields → Contact, folder "Restoration Radio"). The keys must be exactly:
+
+   | Field name | Type | Key |
+   |---|---|---|
+   | Radio Song Title | Single line | `radio_song_title` |
+   | Radio Artist Name | Single line | `radio_artist_name` |
+   | Radio Decision | Single line | `radio_decision` |
+   | Radio Station Note | Multi line | `radio_station_note` |
+   | Radio License ID | Single line | `radio_license_id` |
+   | Radio License Summary | Multi line | `radio_license_summary` |
+
+3. **Email templates**: paste each file in `docs/ghl-emails/` into Marketing → Emails → Templates (code editor).
+4. **Workflows**: one per event tag (table in `docs/ghl-emails/README.md`). Trigger: Contact Tag → Tag added → the
+   tag. Action: Send Email, From name "Restoration Radio", from radio@restorationrecords.net, with the template.
+   Settings: **Allow re-entry** on. "Radio · Song received" and "Radio · Take-down" also send an internal notification
+   to radio@restorationrecords.net.
+5. **Booth → Settings**: station contact email `radio@restorationrecords.net`, and check only the licenses the station
+   really holds.
 
 ## Updating the app later
 

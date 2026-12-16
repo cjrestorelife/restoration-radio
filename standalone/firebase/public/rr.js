@@ -72,8 +72,9 @@
   var outboxQ = [];
   window.RR_CRM = function (kind, data) {
     var item = {kind: String(kind), data: {}, ts: Date.now(), page: location.href.split('#')[0]};
-    Object.keys(data || {}).forEach(function (k) { var v = data[k]; if (v !== undefined && v !== null && v !== '') item.data[k] = String(v).slice(0, 1000); });
-    if (kind === 'song_decision') { item.email = String((data && data.email) || '').toLowerCase(); item.name = String((data && data.full_name) || ''); }
+    Object.keys(data || {}).forEach(function (k) { var v = data[k]; if (v !== undefined && v !== null && v !== '') item.data[k] = String(v).slice(0, k === 'license_summary' ? 3000 : 1000); });
+    /* events about someone else (the artist a decision is for, a parent or guardian's copy) carry their own email */
+    if (kind === 'song_decision' || kind === 'license_guardian') { item.email = String((data && data.email) || '').toLowerCase(); item.name = String((data && data.full_name) || ''); }
     else { item.email = acct.email; item.name = acct.name; }
     if (!item.email) return; /* a contact needs an email */
     outboxQ.push(item); flushOutbox();
@@ -452,20 +453,62 @@
         }
       } finally { boxBusy = false; poke(); }
     }
-    var TAGS = {listener_signup: ['radio', 'radio-listener'], artist_profile: ['radio', 'radio-artist'], artist_updated: ['radio', 'radio-artist'], song_submitted: ['radio', 'radio-artist', 'radio-submitted']};
-    var LABEL = {listener_signup: 'Signed up on Restoration Radio', artist_profile: 'Created a Restoration Radio artist profile', artist_updated: 'Updated their Restoration Radio artist profile', song_submitted: 'Submitted a song to Restoration Radio', song_decision: 'Restoration Radio decision on a submitted song'};
+    /* Sticky tags describe the contact; event tags start GoHighLevel workflows ("Contact Tag added"). An event tag
+       is removed and added again every time, so a second approval or a second license still starts the workflow.
+       Tags go through the add-tags endpoint, never the upsert body, so a contact's other tags are never replaced. */
+    var TAGS = {listener_signup: ['radio', 'radio-listener'], artist_profile: ['radio', 'radio-artist'], artist_updated: ['radio', 'radio-artist'], song_submitted: ['radio', 'radio-artist'], song_decision: ['radio', 'radio-artist'],
+      license_signed: ['radio', 'radio-artist'], license_revoked: ['radio', 'radio-artist'], license_guardian: ['radio', 'radio-guardian']};
+    var LABEL = {listener_signup: 'Signed up on Restoration Radio', artist_profile: 'Created a Restoration Radio artist profile', artist_updated: 'Updated their Restoration Radio artist profile', song_submitted: 'Submitted a song to Restoration Radio', song_decision: 'Restoration Radio decision on a submitted song',
+      license_signed: 'Signed the Restoration Radio Artist Direct License', license_revoked: 'Took a song down and ended its Restoration Radio license', license_guardian: 'Parent or guardian copy of a Restoration Radio artist license'};
+    /* GoHighLevel contact custom fields the emails merge in, e.g. {{contact.radio_song_title}} */
+    var FIELDS = {song_title: 'radio_song_title', artist_name: 'radio_artist_name', decision: 'radio_decision', note: 'radio_station_note', license_id: 'radio_license_id', license_summary: 'radio_license_summary'};
+    function eventTags(v, d) {
+      switch (v.kind) {
+        case 'song_submitted': return ['radio-submitted'];
+        case 'song_decision': return [/approved/i.test(d.decision || '') ? 'radio-approved' : /changes/i.test(d.decision || '') ? 'radio-changes-requested' : 'radio-not-selected'];
+        case 'license_signed': return ['radio-license-signed'];
+        case 'license_revoked': return ['radio-license-revoked'];
+        case 'license_guardian': return ['radio-guardian-copy'];
+        default: return [];
+      }
+    }
+    var json = function (m, b) { return {method: m, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)}; };
+    var cfVals = function (r) { return ((r && r.contact && r.contact.customFields) || []).map(function (f) { return String(f.value != null ? f.value : f.fieldValue != null ? f.fieldValue : f.field_value || ''); }); };
+    async function upsert(body, cf) {
+      if (!cf.length) return ghlFetch('/contacts/upsert', json('POST', body));
+      /* custom fields are addressed by key; GoHighLevel accounts differ on the "contact." prefix, so learn which works once */
+      var modes = ghl.cfMode != null ? [ghl.cfMode] : ['', 'contact.'], last = null;
+      for (var m of modes) {
+        try {
+          var r = await ghlFetch('/contacts/upsert', json('POST', Object.assign({}, body, {customFields: cf.map(function (x) { return {key: m + x[0], field_value: x[1], fieldValue: x[1]}; })})));
+          last = r; var got = cfVals(r);
+          if (cf.some(function (x) { return got.indexOf(x[1]) >= 0; })) { ghl.cfMode = m; return r; }
+        } catch (e) { if (e && e.code === 'ghl_auth') throw e; }
+      }
+      if (!ghl.cfWarned) { ghl.cfWarned = true; console.warn('[rr] GoHighLevel custom fields not found: create them (see docs/GHL-SETUP.md)'); }
+      return last || ghlFetch('/contacts/upsert', json('POST', body));
+    }
+    var lastSent = {};
     async function sendToCrm(v) {
-      var d = v.data || {}, tags = (TAGS[v.kind] || ['radio']).slice();
-      if (v.kind === 'song_decision') tags.push(/approved/i.test(d.decision || '') ? 'radio-approved' : /changes/i.test(d.decision || '') ? 'radio-changes-requested' : 'radio-not-selected');
+      var d = v.data || {}, base = (TAGS[v.kind] || ['radio']).slice(), evt = eventTags(v, d);
+      if (v.kind === 'license_signed') { if (d.under_18 === 'yes') base.push('radio-minor-guardian'); if (d.label_interest === 'yes') base.push('radio-label-interest'); if (d.needs_pro_coverage === 'yes') base.push('radio-needs-pro'); }
+      /* give a workflow time to send one email before the same contact's fields change again */
+      var gap = Date.now() - (lastSent[v.email] || 0); if (evt.length && gap < 20000) await new Promise(function (r) { setTimeout(r, 20000 - gap); });
       var nm = String(v.name || '').trim(), sp = nm.split(/\s+/);
-      var body = {locationId: ghl.loc, email: v.email, tags: tags, source: 'Restoration Radio'};
+      var body = {locationId: ghl.loc, email: v.email, source: 'Restoration Radio'};
       if (nm) { body.name = nm; body.firstName = sp[0]; if (sp.length > 1) body.lastName = sp.slice(1).join(' '); }
       if (v.kind === 'artist_profile' || v.kind === 'artist_updated') { if (d.city) body.city = d.city; if (d.website) body.website = d.website; }
-      var r = await ghlFetch('/contacts/upsert', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      var cf = Object.keys(FIELDS).filter(function (k) { return d[k] != null && d[k] !== ''; }).map(function (k) { return [FIELDS[k], String(d[k])]; });
+      if (v.kind === 'song_decision' && !d.note) cf.push([FIELDS.note, '']);
+      var r = await upsert(body, cf);
       var cid = (r.contact && r.contact.id) || r.id; if (!cid) throw {code: 'ghl_error', message: 'No contact id came back'};
-      var lines = [LABEL[v.kind] || v.kind]; Object.keys(d).forEach(function (k) { if (k !== 'email' && k !== 'full_name') lines.push(k.replace(/_/g, ' ') + ': ' + d[k]); });
+      if (evt.length) await ghlFetch('/contacts/' + cid + '/tags', json('DELETE', {tags: evt})).catch(function () {});
+      await ghlFetch('/contacts/' + cid + '/tags', json('POST', {tags: base.concat(evt)}));
+      if (evt.length) lastSent[v.email] = Date.now();
+      var lines = [LABEL[v.kind] || v.kind]; Object.keys(d).forEach(function (k) { if (k !== 'email' && k !== 'full_name' && k !== 'license_summary') lines.push(k.replace(/_/g, ' ') + ': ' + d[k]); });
+      if (d.license_summary) lines.push('', d.license_summary);
       lines.push('When: ' + new Date(v.ts || Date.now()).toLocaleString('en-US', {timeZone: 'America/New_York'}) + ' ET');
-      if (v.kind !== 'listener_signup') await ghlFetch('/contacts/' + cid + '/notes', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({body: lines.join('\n')})});
+      if (v.kind !== 'listener_signup') await ghlFetch('/contacts/' + cid + '/notes', json('POST', {body: lines.join('\n')}));
     }
     /* the public catalog bundle */
     var src = {tracks: null, artists: null, shows: null, content: null, config: null, likes: null}, pubTimer = 0, lastHash = '';
@@ -654,7 +697,7 @@ const S = {
   me:{id:null, name:'', avatar:'', canEdit:false, isOwner:false, write:null},
   artists:new Map(), tracks:new Map(), shows:[], content:[], config:{}, likeDocs:[], air:null, airV:0, catV:0,
   ready:{tracks:false, artists:false, shows:false, air:false}, slow:false,
-  mySubs:[], mySubsReady:false, subs:[], myReq:[], myReqReady:false, reqs:[],
+  mySubs:[], mySubsReady:false, subs:[], myReq:[], myReqReady:false, reqs:[], myLic:new Map(), licenses:new Map(), licDone:new Set(),
   crate:{tracks:[], artists:[], shows:[]}, crateReady:false,
   comments:[], cmtTid:null, cmtUnsub:null, chat:[], chatKey:null, chatUnsub:null,
   peers:[], reacts:{amen:0, fire:0, replay:0, praise:0}, names:{}, namePending:new Set(),
@@ -665,14 +708,14 @@ const S = {
 if (!['next','talk','story','top'].includes(S.ltab)) S.ltab = 'next';
 
 /* ---------- library ---------- */
-const playable = t => !!t && !!blob(t.audio) && !t.hidden;
+const playable = t => !!t && !!blob(t.audio) && !t.hidden && licLive(t);
 const approved = () => [...S.tracks.values()].filter(playable);
 const durOf = t => Math.max(20, Math.min(3600, +t.dur || 210));
 const isFresh = (t, now = Date.now()) => now - (+t.approvedAt || 0) < 30 * 864e5;
 const weightOf = t => (+t.weight || 2) + (t.fresh && Date.now() - (+t.approvedAt || 0) < 72 * 36e5 ? 2 : 0);
 const sayDur = s => Math.max(6, Math.min(90, Math.round(String(s || '').split(/\s+/).filter(Boolean).length / 2.6 + 3)));
 function rotationList(raw) {
-  let l = approved(); if (S.facility && !raw) l = l.filter(t => t.inside);
+  let l = approved(); if (S.facility && !raw) l = l.filter(inOK);
   return l.sort((a, b) => a.id < b.id ? -1 : 1);
 }
 const qDur = items => items.reduce((s, it) => s + (it.say ? sayDur(it.say) * 1000 : playable(S.tracks.get(it.tid)) ? durOf(S.tracks.get(it.tid)) * 1000 : 0), 0);
@@ -919,9 +962,10 @@ P.audio.addEventListener('play', () => renderPlayState());
 P.audio.addEventListener('pause', () => renderPlayState());
 function playDemand(tid) {
   const t = S.tracks.get(tid); if (!t) return;
+  if (!directOK(t) || !playable(t)) { toast('This one plays only live on the station, not on demand.'); return; }
   stopBed(); P.mode = 'demand'; P.segKey = null; load(t, 0); onFocusMaybe(true); toast('Playing on demand. Tap Back to live any time.', 'ok');
 }
-function demandNext(tid) { const t = S.tracks.get(tid); if (!t) return null; const l = approved().filter(x => x.aid === t.aid).sort((a, b) => (b.approvedAt || 0) - (a.approvedAt || 0)); const i = l.findIndex(x => x.id === tid); return i >= 0 && i + 1 < l.length ? l[i + 1] : null; }
+function demandNext(tid) { const t = S.tracks.get(tid); if (!t) return null; const l = approved().filter(x => x.aid === t.aid && directOK(x)).sort((a, b) => (b.approvedAt || 0) - (a.approvedAt || 0)); const i = l.findIndex(x => x.id === tid); return i >= 0 && i + 1 < l.length ? l[i + 1] : null; }
 function togglePlay() {
   if (P.mode === 'off') return tuneIn();
   if (P.mode === 'live') return stopAll();
@@ -1139,14 +1183,16 @@ function startShared() {
 function startMine() {
   if (S.mineOn || !S.db || !S.me.id) return; S.mineOn = true; const id = S.me.id;
   listen(S.db.doc('subs/' + id), s => { S.mySubs = s.exists ? [...(s.data().items || [])] : []; if (fresh(s)) S.mySubsReady = true; refresh(); }, 'mysubs');
+  if (!S.me.canEdit) listen(S.db.collection('licenses').where('uid', '==', id), s => { S.myLic = new Map(rows(s).map(r => [r.id, r])); refresh(); }, 'mylic');
   listen(S.db.doc('requests/' + id), s => { S.myReq = s.exists ? [...(s.data().items || [])] : []; if (fresh(s)) S.myReqReady = true; refreshReqModal(); }, 'myreq');
   listen(S.db.collection('data/users/' + id).doc('crate'), s => { if (s.exists) { const d = s.data(); S.crate = {tracks:[...(d.tracks || [])], artists:[...(d.artists || [])], shows:[...(d.shows || [])]}; } if (fresh(s)) S.crateReady = true; refresh(); }, 'crate');
   if (S.me.canEdit) {
     listen(S.db.collection('subs'), s => { S.subs = rows(s).map(r => ({uid:r.id, items:[...(r.items || [])]})); refresh(); }, 'subs');
     listen(S.db.collection('requests'), s => { S.reqs = rows(s).map(r => ({uid:r.id, items:[...(r.items || [])]})); refresh(); }, 'requests');
+    listen(S.db.collection('licenses'), s => { S.licenses = new Map(rows(s).map(r => [r.id, r])); S.myLic = new Map([...S.licenses].filter(([, l]) => l.uid === id)); boothLicenses(); refresh(); }, 'licenses');
   }
 }
-function afterCatalog() { S.onAir = onAir(); if (P.mode === 'live') syncLive(false); onFocusMaybe(true); refresh(); }
+function afterCatalog() { if (S.licenses.size) boothLicenses(); S.onAir = onAir(); if (P.mode === 'live') syncLive(false); onFocusMaybe(true); refresh(); }
 function startRoom() {
   const r = S.room;
   r.onPeers(ch => { S.peers = ch.peers.filter(p => p.kind === 'viewer'); renderHere(); if (S.route === 'live') renderPeers(); if (S.route === 'control') renderBoard(); }, () => {});
@@ -1191,7 +1237,7 @@ async function toggleLike(tid) {
 function countdown(n = 10) {
   const since = Date.now() - 30 * 864e5; const m = new Map();
   for (const d of S.likeDocs) if ((+d.ts || 0) >= since) m.set(d.tid, (m.get(d.tid) || 0) + 1);
-  return [...m.entries()].map(([tid, c]) => ({t:S.tracks.get(tid), c})).filter(x => playable(x.t) && (!S.facility || x.t.inside)).sort((a, b) => b.c - a.c || (b.t.approvedAt || 0) - (a.t.approvedAt || 0)).slice(0, n);
+  return [...m.entries()].map(([tid, c]) => ({t:S.tracks.get(tid), c})).filter(x => playable(x.t) && directOK(x.t) && (!S.facility || inOK(x.t))).sort((a, b) => b.c - a.c || (b.t.approvedAt || 0) - (a.t.approvedAt || 0)).slice(0, n);
 }
 
 /* comments & chat */
@@ -1251,7 +1297,7 @@ function floatReact(k) {
 }
 
 /* ---------- routing & shell ---------- */
-const ROUTES = {listen:'Listen', live:'Live room', artists:'Artists', schedule:'Schedule', network:'More Restoration', submit:'Submit music', crate:'My crate', control:'The Booth', about:'About'};
+const ROUTES = {listen:'Listen', live:'Live room', artists:'Artists', schedule:'Schedule', network:'More Restoration', submit:'Submit music', crate:'My crate', control:'The Booth', about:'About', license:'Artist license'};
 function onRoute() {
   const h = decodeURIComponent(location.hash.slice(1));
   if (h.startsWith('artist-')) { S.route = 'artist'; S.param = h; } else { S.route = ROUTES[h] ? h : 'listen'; S.param = null; }
@@ -1267,7 +1313,7 @@ function renderView(scroll) {
   const a = r === 'artist' ? findArtistBySlug(S.param) : null;
   $('#crumb').textContent = r === 'artist' ? (a ? a.name : 'Artist') : ROUTES[r];
   document.title = r === 'listen' ? 'Restoration Radio' : `${r === 'artist' && a ? a.name : ROUTES[r]} \u00b7 Restoration Radio`;
-  const V = {listen:vListen, live:vLive, artists:vArtists, artist:vArtist, schedule:vSchedule, network:vNetwork, submit:vSubmit, crate:vCrate, control:vControl, about:vAbout}[r];
+  const V = {listen:vListen, live:vLive, artists:vArtists, artist:vArtist, schedule:vSchedule, network:vNetwork, submit:vSubmit, crate:vCrate, control:vControl, about:vAbout, license:vLicense}[r];
   $('#view').innerHTML = V();
   if (r === 'listen') { mountCanvases(); renderTicker(); renderNow(); renderLtab(true); }
   else { cancelAnimationFrame(VZ.raf); VZ.ctx = null; VZ.wctx = null; VZ.w = null; }
@@ -1414,8 +1460,9 @@ function renderLtab(force) {
   if (S.ltab === 'talk') renderComments(); else if (S.ltab === 'next') renderLists(); else if (S.ltab === 'story') renderStory(); else renderTop();
   renderLtabCount();
 }
-function qRow(x, time) {
+function qRow(x, time, ahead) {
   const t = x.track; const it = x.item || {};
+  if (t && ahead && !directOK(t)) return `<li class="qi"><time>${time}</time><span class="art mic">${icon('note')}</span><div><b>From the rotation</b><span>Tune in to hear what\u2019s next</span></div></li>`;
   if (!t && x.say) return `<li class="qi"><time>${time}</time><span class="art mic">${icon('mic')}</span><div><b>On the mic</b><span>${esc(clip(x.say, 90))}</span></div></li>`;
   if (!t) return '';
   return `<li class="qi"><time>${time}</time>${artHTML(t.art)}<div><button data-act="artist" data-id="${esc(t.aid)}"><b>${esc(t.title)}</b></button><span>${esc(artistName(t))}${it.ded ? ` \u00b7 for ${esc(it.ded.name || 'a listener')}` : ''}</span></div>${it.src === 'request' ? `<span class="pill warn plain">Request</span>` : ''}</li>`;
@@ -1423,7 +1470,7 @@ function qRow(x, time) {
 function renderLists() {
   const el = $('#lt-body'); if (!el) return;
   const nx = P.mode === 'demand' ? [] : upNext(5), rc = recent(5);
-  setHTML(el, `<div class="lgrid"><section class="card"><div class="card-h"><h2>Coming up</h2><span class="muted small">Times are yours</span></div><ol class="qlist">${nx.length ? nx.map(x => qRow(x, clock(x.start))).join('') : `<li class="muted small">${P.mode === 'demand' ? 'You\u2019re on demand. Go back to live to see what\u2019s next.' : S.onAir.off ? 'We\u2019re off air for a moment. The program picks back up soon.' : 'The program fills up as songs are approved.'}</li>`}</ol></section>
+  setHTML(el, `<div class="lgrid"><section class="card"><div class="card-h"><h2>Coming up</h2><span class="muted small">Times are yours</span></div><ol class="qlist">${nx.length ? nx.map(x => qRow(x, clock(x.start), true)).join('') : `<li class="muted small">${P.mode === 'demand' ? 'You\u2019re on demand. Go back to live to see what\u2019s next.' : S.onAir.off ? 'We\u2019re off air for a moment. The program picks back up soon.' : 'The program fills up as songs are approved.'}</li>`}</ol></section>
     <section class="card"><div class="card-h"><h2>Just played</h2></div><ol class="qlist">${rc.length ? rc.map(x => qRow(x, clock(x.at))).join('') : '<li class="muted small">Nothing yet.</li>'}</ol>
     ${S.facility ? '' : `<button class="btn reqline" data-act="request">${icon('phone')}<span><b>Call the request line</b><small>Pick a song, send a dedication</small></span></button>`}</section></div>`);
 }
@@ -1507,7 +1554,7 @@ function myReqHTML() {
 function requestModal(preTid) {
   if (needSignIn('Sign in to call the request line.')) return;
   if (!canWrite()) { toast(S.me.id ? 'Ask the station for contributor access to call the request line.' : 'Sign in to call the request line.'); return; }
-  const list = approved().filter(t => !S.facility || t.inside).sort((a, b) => a.title.localeCompare(b.title));
+  const list = approved().filter(t => directOK(t) && (!S.facility || inOK(t))).sort((a, b) => a.title.localeCompare(b.title));
   if (!list.length) { toast('The request line opens once the first songs are on the station.'); return; }
   const cur = focusTrack(); const pick = preTid || (cur && cur.id);
   openModal('The request line', `<form id="req-form" class="stack"><p class="lede" style="margin:0">Pick a song and send it to the DJ. Add a dedication and it might be read on air.</p>
@@ -1587,7 +1634,7 @@ function renderReactCounts() { $$('[data-rc]').forEach(e => { const n = S.reacts
 
 /* ---------- ARTISTS ---------- */
 function artistTracks(aid) { return approved().filter(t => t.aid === aid).sort((a, b) => (b.year || 0) - (a.year || 0) || (b.approvedAt || 0) - (a.approvedAt || 0)); }
-function listedArtists() { return [...S.artists.values()].filter(a => a.name && (artistTracks(a.id).length || a.inHouse) && (!S.facility || artistTracks(a.id).some(t => t.inside))); }
+function listedArtists() { return [...S.artists.values()].filter(a => a.name && (artistTracks(a.id).length || a.inHouse) && (!S.facility || artistTracks(a.id).some(inOK))); }
 function vArtists() {
   const g = ['All', ...GENRES];
   return `<section><h1 class="h">Artists</h1><p class="lede">Independent artists, Bible &amp; Beats regulars and Studio Grind Academy voices. Tap anyone to hear their music and reach them.</p>
@@ -1607,7 +1654,7 @@ function socialLinks(a) { return SOCIALS.filter(([k]) => https((a.social || {})[
 function vArtist() {
   const a = findArtistBySlug(S.param);
   if (!a) return `<div class="empty" style="margin-top:40px"><h3>${S.ready.artists ? 'Artist not found' : 'Loading\u2026'}</h3><a class="btn" href="#artists">${icon('back')}All artists</a></div>`;
-  const tr = artistTracks(a.id).filter(t => !S.facility || t.inside); const fol = S.crate.artists.includes(a.id); const now = S.onAir.track;
+  const tr = artistTracks(a.id).filter(t => !S.facility || inOK(t)); const trD = tr.filter(directOK); const fol = S.crate.artists.includes(a.id); const now = S.onAir.track;
   const sup = https(a.support); const email = EMAIL_RE.test(a.email || '') ? a.email : '';
   const totLikes = tr.reduce((s, t) => s + likeCount(t.id), 0);
   const best = countdown(10).findIndex(x => x.t.aid === a.id);
@@ -1621,9 +1668,9 @@ function vArtist() {
         <div class="muted" style="font-size:17px">${esc([a.city, a.genre].filter(Boolean).join(' \u00b7 '))}</div>
         <div class="stats"><div><b>${num(tr.length)}</b>songs on the station</div><div><b>${num(totLikes)}</b>listener saves</div>${best >= 0 ? `<div><b>#${best + 1}</b>People\u2019s Countdown</div>` : ''}</div>
         <div class="row">
-          ${tr.length ? `<button class="btn red" data-act="play-demand" data-id="${esc(tr[0].id)}">${icon('play')}Play ${esc(a.name)}</button>` : ''}
+          ${trD.length ? `<button class="btn red" data-act="play-demand" data-id="${esc(trD[0].id)}">${icon('play')}Play ${esc(a.name)}</button>` : ''}
           <button class="btn ${fol ? 'on' : ''}" data-act="follow" data-id="${esc(a.id)}" aria-pressed="${fol}">${icon(fol ? 'check' : 'plus')}${fol ? 'Following' : 'Follow'}</button>
-          ${tr.length && !S.facility ? `<button class="btn" data-act="request" data-id="${esc(tr[0].id)}">${icon('phone')}Request</button>` : ''}
+          ${trD.length && !S.facility ? `<button class="btn" data-act="request" data-id="${esc(trD[0].id)}">${icon('phone')}Request</button>` : ''}
           ${sup ? `<a class="btn" data-ext href="${esc(sup)}" target="_blank" rel="noopener">${icon('gift')}Support</a>` : ''}
           <button class="btn ghost" data-act="share" data-id="${esc(a.id)}" data-ext>${icon('link')}Share</button>
           ${S.me.canEdit ? `<button class="btn ghost" data-act="edit-artist" data-id="${esc(a.id)}">${icon('edit')}Edit</button>` : ''}
@@ -1634,7 +1681,7 @@ function vArtist() {
     <div class="lgrid">
       <section class="card"><div class="card-h"><h2>Discography</h2><span class="muted small">${plural(tr.length, 'song')}</span></div>
         <div class="disco">${tr.length ? tr.map(t => { const L = t.links || {}; const pl = P.mode === 'demand' && P.tid === t.id && !P.audio.paused;
-          return `<div class="dt ${pl ? 'playing' : ''}"><button class="pbtn" data-act="${pl ? 'toggle' : 'play-demand'}" data-id="${esc(t.id)}" aria-label="${pl ? 'Pause' : 'Play'} ${esc(t.title)}">${icon(pl ? 'pause' : 'play')}</button>${artHTML(t.art)}<div><b>${esc(t.title)}</b><div class="meta">${esc([t.year, t.genre, mmss(durOf(t))].filter(Boolean).join(' \u00b7 '))}${likeCount(t.id) ? ` \u00b7 ${plural(likeCount(t.id), 'save')}` : ''}${isFresh(t) ? ' \u00b7 <span style="color:var(--red-hi)">New</span>' : ''}</div></div>
+          return `<div class="dt ${pl ? 'playing' : ''}">${directOK(t) ? `<button class="pbtn" data-act="${pl ? 'toggle' : 'play-demand'}" data-id="${esc(t.id)}" aria-label="${pl ? 'Pause' : 'Play'} ${esc(t.title)}">${icon(pl ? 'pause' : 'play')}</button>` : `<span class="pbtn" title="Hear it live on the station" aria-hidden="true" style="opacity:.35">${icon('play')}</span>`}${artHTML(t.art)}<div><b>${esc(t.title)}</b><div class="meta">${esc([t.year, t.genre, mmss(durOf(t))].filter(Boolean).join(' \u00b7 '))}${likeCount(t.id) ? ` \u00b7 ${plural(likeCount(t.id), 'save')}` : ''}${isFresh(t) ? ' \u00b7 <span style="color:var(--red-hi)">New</span>' : ''}</div></div>
           <div class="links">${[['spotify','Spotify'],['apple','Apple Music'],['yt','YouTube']].filter(([k]) => https(L[k])).map(([k, n]) => `<a href="${esc(https(L[k]))}" target="_blank" rel="noopener" aria-label="${n}" title="${n}">${icon(SOC_ICON[k])}</a>`).join('')}<button class="btn ghost icon" data-act="like" data-id="${esc(t.id)}" aria-label="Save">${icon(iLike(t.id) ? 'heart-f' : 'heart')}</button></div></div>`; }).join('') : '<p class="muted">No songs on the station yet.</p>'}</div></section>
       <aside class="stack">
         <section class="card"><h2 style="margin-bottom:10px">About</h2><p class="story" style="color:var(--fg-2);white-space:pre-line">${a.bio ? esc(a.bio) : 'No bio yet.'}</p></section>
@@ -1671,6 +1718,193 @@ function vNetwork() {
       : `<div class="empty" style="grid-column:1/-1"><h3>Nothing posted yet</h3><p>Sermons, videos, episodes and events from across Restoration will show up here.</p></div>`}</div></section>`;
 }
 
+/* ---------- RIGHTS & LICENSING ----------
+   Every song carries a rights record (track.lic: basis, scope, end date). Artist submissions are covered by the
+   Artist Direct License below, e-signed in the submit form and stored, unchangeable, in licenses/{id}.
+   A song without a direct license (basis 'blanket') may only use what the statutory webcasting license allows:
+   no on-demand plays, no requests, and no title shown before it airs (17 U.S.C. 114(d)(2), 114(j)(7)). */
+const LIC_V = '2026-12-15';
+const LIC_MAIL = 'radio@restorationrecords.net';
+const LIC_SCOPES = {
+  radio:['Radio play', 'Play it on the 24/7 stream, live shows, the website and apps, including listener requests, replays on demand inside the app, and showing its title under \u201cComing up\u201d before it airs.'],
+  promo:['Promotion', 'Use your artist name, photo, bio, cover art and clips of up to 60 seconds to promote the song and the station on social media, email, flyers and ads.'],
+  fac:['Facility listening', 'Play it on listening-only tablets and speakers in prisons, juvenile facilities, schools and Bible & Beats programs, for people who can\u2019t use the open internet.'],
+  arch:['Recorded shows & podcasts', 'Include it in recorded shows, replays and podcast episodes the station publishes for people to play later.']
+};
+const LIC_TERMS = {ongoing:'Until I take it down', '1y':'For 12 months', date:'Until a date I choose'};
+const BASIS = {direct:'Artist direct license (e-signed)', owned:'Restoration owns or controls the recording and the song', signed:'Signed agreement on file (paper or PDF)', blanket:'Station\u2019s PRO + SoundExchange licenses only'};
+const LIC_MASTER = {self:'I do', company:'A label or company I\u2019m authorized to sign for', other:'Someone else'};
+const LIC_COMP = {solo:'I wrote it by myself', all:'I co-wrote it, and every co-writer agreed to this license', partial:'I co-wrote it, but not every co-writer has agreed yet', cover:'It\u2019s someone else\u2019s song (a cover or remake)'};
+const LIC_SAMP = {none:'No samples, and the beat is original', cleared:'Samples are cleared, or the beat is licensed and allows radio use', uncleared:'There\u2019s a sample or beat I haven\u2019t cleared'};
+const licOf = t => (t && t.lic) || {};
+const licLive = (t, now = Date.now()) => { const l = licOf(t); return !l.revoked && !(+l.until && now > +l.until); };
+/* songs the station may play on demand, take requests for and list ahead of airtime */
+const directOK = t => ['direct', 'owned', 'signed'].includes(licOf(t).basis);
+const inOK = t => !!t && !!t.inside && licOf(t).fac !== false;
+const fmtDate = ms => new Date(+ms).toLocaleDateString('en-US', {year:'numeric', month:'long', day:'numeric'});
+const termLine = l => l.term === 'date' && +l.until ? 'until ' + fmtDate(l.until) : l.term === '1y' && +l.until ? 'for 12 months, until ' + fmtDate(l.until) : 'until you take it down';
+const needsPro = l => l.comp === 'partial' || l.comp === 'cover' || ['SESAC', 'GMR', 'Other'].includes(l.pro);
+async function sha256(s) { try { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(''); } catch { return 'fnv:' + hash(s).toString(16); } }
+/* The agreement. With `o` (a signed license) it becomes the signer's own copy, with their choices filled in. */
+function licenseText(o) {
+  const sc = o ? (o.scope || {}) : null, mark = k => sc ? (sc[k] ? ' [INCLUDED]' : ' [NOT INCLUDED: you didn\u2019t choose it]') : (k === 'radio' ? ' [always included]' : ' [only if you choose it]');
+  const S2 = [
+    ['Restoration Radio Artist Direct License', `Version ${LIC_V}. Plain-language terms for letting Restoration Radio play your music. You keep your music; you just give us permission.`],
+    ['1. Who this is between', `This license is between you, the artist who submits the song (\u201cyou\u201d), and Restoration Media Group LLC of Atlanta, Georgia, doing business as Restoration Radio (\u201cthe Station\u201d). If you sign for a band, label or company, \u201cyou\u201d includes them, and you confirm you\u2019re allowed to sign for them. If you\u2019re under 18, your parent or legal guardian signs with you and agrees to everything here for you.`],
+    ['2. What it covers', `The sound recording and the song (the music and lyrics) you submit, together with the title, cover art, credits, story and artist profile you give us with it (all together, \u201cthe Song\u201d).`],
+    ['3. What you allow the Station to do', `You give the Station a non-exclusive, royalty-free license, for the term in section 7 and wherever the Station\u2019s streams and apps can be heard, to do the things below. The Station only does the optional ones you chose.\n(a) ${LIC_SCOPES.radio[0]}${mark('radio')}: make the copies needed to store and stream the Song, and play it publicly by digital audio transmission on Restoration Radio: the 24/7 stream, live shows, the website and apps. This includes playing it when listeners request it, letting listeners replay it on demand inside the app, and showing its title under \u201cComing up\u201d before it airs.\n(b) ${LIC_SCOPES.promo[0]}${mark('promo')}: use your artist name, photo, bio, cover art and clips of up to 60 seconds of the Song to promote the Song and the Station on social media, email, flyers and ads.\n(c) ${LIC_SCOPES.fac[0]}${mark('fac')}: play the Song on listening-only tablets and speakers in prisons, juvenile facilities, schools and Bible & Beats programs.\n(d) ${LIC_SCOPES.arch[0]}${mark('arch')}: include the Song in recorded shows, replays and podcast episodes the Station publishes for people to play later.`],
+    ['4. What stays yours', `You keep full ownership of the recording and the song. This license is non-exclusive: you\u2019re free to sign with labels, distributors and publishers and to license the Song to anyone else. The Station gets no ownership, can\u2019t sell the Song, and can\u2019t license it to anyone else, except that companies that store and deliver the stream for the Station (such as hosting and streaming providers) may handle it only to run the Station. This is not a record, publishing, management or distribution deal.`],
+    ['5. No fees either way', `Submitting is free and you pay nothing. The Station pays no fee or royalty for the uses in this license. Because this is a direct license from you, the Station doesn\u2019t rely on SoundExchange\u2019s statutory license for the recording on these plays, so no SoundExchange royalties are paid for them. For the song (composition): if you or a co-writer belong to a performing rights organization (ASCAP, BMI, SESAC or GMR), you\u2019re licensing your share only as far as your agreement with that organization allows. ASCAP and BMI let members license directly; BMI asks members to tell it in writing within 10 days. Any share you can\u2019t license is covered only by the Station\u2019s own licenses with those organizations, and the Station won\u2019t play the Song where it doesn\u2019t have them.`],
+    ['6. Your promises', `By signing, you promise that: (a) you own the recording, or its owner has authorized you to sign; (b) you wrote the song, or every co-writer agreed to this license, or you told us in the form that not all of them have; (c) every sample, interpolation and beat in the Song is cleared or properly licensed, and any beat lease you rely on allows radio or broadcast use; (d) no contract with a label, distributor, publisher or anyone else stops you from granting this license; and (e) the Song doesn\u2019t infringe anyone\u2019s rights or defame anyone, and what you tell us in the form is true. If any of this stops being true, tell us right away at ${LIC_MAIL} and we\u2019ll take the Song down. If someone makes a claim against the Station because one of these promises wasn\u2019t true, you agree to help resolve it and to cover the Station\u2019s reasonable costs from that claim, and the Station may take the Song down immediately.`],
+    ['7. How long it lasts, and taking it down', `The license starts when you sign and lasts ${o ? termLine(o) : 'for the term you choose: until you take it down, for 12 months, or until a date you pick'}. You can end it at any time by pressing \u201cTake it down\u201d next to the song on your Submit music page, or by emailing ${LIC_MAIL}. The Station stops scheduling the Song as soon as the request reaches The Booth and finishes removing it within 7 days. Ending the license doesn\u2019t undo plays or posts from before; if you ask, the Station also removes promotional posts it controls. The Station decides what it plays and may stop playing the Song at any time.`],
+    ['8. If you\u2019re under 18', `A minor\u2019s agreement needs a parent or legal guardian. If you\u2019re under 18, your parent or guardian must sign with you. By signing, they confirm they\u2019ve read this license and agree to it for you, and the Station may contact them about the Song.`],
+    ['9. Signing electronically', `You agree to sign electronically. Checking the boxes and typing your full legal name is your signature and has the same effect as signing on paper. The Station keeps a record of this license, its version, the date and time, and what you entered, and emails a copy to the email on your account. Email ${LIC_MAIL} for a free paper copy.`],
+    ['10. Everything else', `This is the whole agreement about the Station\u2019s use of the Song and replaces earlier terms about it. If the Station updates this license, a new version only applies to songs you sign it for. Georgia law governs it. If part of it can\u2019t be enforced, the rest still applies. Questions: ${LIC_MAIL}.`]
+  ];
+  if (o) S2.push(['Your signed details', [`Song: ${o.title || ''}${o.artist ? ' by ' + o.artist : ''}`, `Signed by: ${o.signedName} (legal name ${o.legalName})${o.minor && o.guardian ? `; parent/guardian ${o.guardian.name} <${o.guardian.email}>` : ''}`, `Account email: ${o.email || ''}`, `Recording owner: ${LIC_MASTER[o.master] || ''}${o.company ? ' (' + o.company + ')' : ''}`, `Songwriting: ${LIC_COMP[o.comp] || ''}${o.writers ? ' (' + o.writers + ')' : ''}`, `Samples and beats: ${LIC_SAMP[o.samples] || ''}`, `PRO: ${o.pro || 'Not registered'}`, `Term: ${termLine(o)}`, `Signed: ${new Date(+o.signedAt).toLocaleString('en-US', {timeZone:TZ})} Eastern`, `License ID: ${o.id || ''} \u00b7 SHA-256 of the agreement text: ${o.sha || ''}`].join('\n')]);
+  return S2;
+}
+const licPlain = o => licenseText(o).map(([h, b]) => h + '\n' + b).join('\n\n');
+const licHTML = o => licenseText(o).map(([h, b], i) => `<${i ? 'h3' : 'h2'} style="margin:${i ? '18px' : '0'} 0 6px">${esc(h)}</${i ? 'h3' : 'h2'}>${String(b).split('\n').map(p => `<p class="small" style="margin:0 0 6px;line-height:1.6">${esc(p)}</p>`).join('')}`).join('');
+function licenseModal(lid) {
+  const l = lid ? (S.myLic.get(lid) || S.licenses.get(lid)) : null;
+  openModal(l ? 'Your signed license' : 'Artist Direct License', `<div class="stack" style="gap:0;max-height:62vh;overflow:auto;padding-right:6px">${licHTML(l ? {...l, id:lid} : null)}</div>
+    <div class="mfoot">${l ? `<button type="button" class="btn ghost" data-act="copy" data-v="${esc(licPlain({...l, id:lid}))}">${icon('copy')}Copy text</button>` : ''}<span class="sp"></span><button type="button" class="btn red" data-act="close-modal">Close</button></div>`, {wide:true});
+}
+/* the rights part of the submit form */
+function rightsFields() {
+  const sel = (id, map, ph) => `<select class="inp" id="${id}"><option value="">${esc(ph)}</option>${Object.entries(map).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select>`;
+  return `<fieldset class="stack rights" id="rights" style="gap:12px;padding:16px;border:1px solid var(--line,#2a2a2e);border-radius:14px;margin:0">
+    <legend style="padding:0 6px"><b>Rights &amp; license</b></legend>
+    <p class="small muted" style="margin:0">You keep ownership of your music. This gives Restoration Radio permission to play it, and nothing airs until the station approves it. <button type="button" class="linkbtn" data-act="lic-read">Read the full license</button></p>
+    <div class="fgrid">
+      <div class="field"><label for="l-legal">Your full legal name <span class="req">*</span></label><input class="inp" id="l-legal" maxlength="120" autocomplete="name" value="${esc(S.me.name || '')}"></div>
+      <div class="field"><label for="l-age">Your age <span class="req">*</span></label>${sel('l-age', {adult:'I\u2019m 18 or older', minor:'I\u2019m 13 to 17', child:'I\u2019m under 13'}, 'Choose one')}</div>
+      <div class="field full" id="l-guard" hidden><div class="stack" style="gap:10px;padding:12px;border-radius:10px;background:var(--panel-2)"><b>A parent or legal guardian signs with you</b>
+        <div class="fgrid"><div class="field"><label for="l-gname">Parent or guardian\u2019s full name <span class="req">*</span></label><input class="inp" id="l-gname" maxlength="120"></div>
+        <div class="field"><label for="l-gemail">Their email <span class="req">*</span></label><input class="inp" id="l-gemail" type="email" maxlength="160"><span class="hint">They get a copy of the license.</span></div></div>
+        <label class="chk"><input type="checkbox" id="l-gok">I\u2019m this artist\u2019s parent or legal guardian. I\u2019ve read the license and agree to it for them.</label></div></div>
+      <div class="field"><label for="l-master">Who owns the recording (the master)? <span class="req">*</span></label>${sel('l-master', LIC_MASTER, 'Choose one')}</div>
+      <div class="field" id="l-co" hidden><label for="l-company">Label or company name <span class="req">*</span></label><input class="inp" id="l-company" maxlength="120"></div>
+      <div class="field"><label for="l-comp">Who wrote the song? <span class="req">*</span></label>${sel('l-comp', LIC_COMP, 'Choose one')}</div>
+      <div class="field" id="l-wr" hidden><label for="l-writers">Co-writers or original songwriters</label><input class="inp" id="l-writers" maxlength="300" placeholder="Names, and their PRO if you know it"></div>
+      <div class="field"><label for="l-samples">Samples and beats <span class="req">*</span></label>${sel('l-samples', LIC_SAMP, 'Choose one')}</div>
+      <div class="field"><label for="s-pro">Your performing rights org</label><select class="inp" id="s-pro"><option>Not registered</option><option>ASCAP</option><option>BMI</option><option>SESAC</option><option>GMR</option><option>Other</option></select><span class="hint">ASCAP and BMI let you license directly. BMI asks you to tell them within 10 days.</span></div>
+    </div>
+    <div class="stack" style="gap:8px"><span class="lbl">What you\u2019re allowing</span>
+      ${Object.entries(LIC_SCOPES).map(([k, [n, d]]) => `<label class="chk"><input type="checkbox" id="l-${k}" ${k === 'arch' ? '' : 'checked'} ${k === 'radio' ? 'disabled' : ''}><span><b>${esc(n)}</b>${k === 'radio' ? ' <span class="small muted">(required)</span>' : ''}<br><span class="small muted">${esc(d)}</span></span></label>`).join('')}</div>
+    <div class="fgrid">
+      <div class="field"><label for="l-term">How long</label><select class="inp" id="l-term">${Object.entries(LIC_TERMS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select><span class="hint">You can take it down any time, whichever you pick.</span></div>
+      <div class="field" id="l-dt" hidden><label for="l-until">End date <span class="req">*</span></label><input class="inp" id="l-until" type="date"></div>
+    </div>
+    <label class="chk"><input type="checkbox" id="l-label"><span>I\u2019d like to talk with Restoration Records about distribution or a deal <span class="small muted">(optional, separate from this license)</span></span></label>
+    <div class="stack" style="gap:10px;padding:14px;border-radius:12px;background:var(--panel-2)">
+      <label class="chk"><input type="checkbox" id="s-r2">The song is clean and fits the station guidelines.</label>
+      <label class="chk"><input type="checkbox" id="l-agree">I\u2019ve read the Restoration Radio Artist Direct License (version ${LIC_V}) and I agree to it.</label>
+      <label class="chk"><input type="checkbox" id="l-esign">I agree to sign electronically and to get my copy by email.</label>
+      <div class="field"><label for="l-sign">Type your full legal name to sign <span class="req">*</span></label><input class="inp" id="l-sign" maxlength="120" autocomplete="off" style="font-style:italic"></div>
+    </div>
+  </fieldset>`;
+}
+function rightsToggle() {
+  const v = id => ($(id) || {}).value || '';
+  const show = (id, on) => { const e = $(id); if (e) e.hidden = !on; };
+  show('#l-guard', v('#l-age') === 'minor'); show('#l-co', v('#l-master') === 'company');
+  show('#l-wr', ['all', 'partial', 'cover'].includes(v('#l-comp'))); show('#l-dt', v('#l-term') === 'date');
+}
+/* read and check the rights part; returns {lic} or {err} */
+function readRights() {
+  const v = id => (($(id) || {}).value || '').trim(), on = id => !!($(id) || {}).checked;
+  const legal = clip(v('#l-legal'), 120), sign = clip(v('#l-sign'), 120), age = v('#l-age'), master = v('#l-master'), comp = v('#l-comp'), samples = v('#l-samples');
+  const miss = [];
+  if (legal.split(/\s+/).length < 2) miss.push('your full legal name (first and last)');
+  if (!age) miss.push('your age');
+  if (!master) miss.push('who owns the recording');
+  if (!comp) miss.push('who wrote the song');
+  if (!samples) miss.push('samples and beats');
+  if (miss.length) return {err:'Still needed: ' + miss.join(', ') + '.'};
+  if (age === 'child') return {err:`Artists under 13 can\u2019t sign up online. A parent or guardian can email ${LIC_MAIL} and we\u2019ll help.`};
+  if (master === 'other') return {err:'Only the owner of the recording, or someone they authorize, can license it. Ask the owner to submit it, or to authorize you in writing first.'};
+  if (samples === 'uncleared') return {err:'Every sample and beat has to be cleared or licensed for radio before the station can play the song. Clear it, or send a version without it.'};
+  const company = clip(v('#l-company'), 120); if (master === 'company' && !company) return {err:'Add the label or company name.'};
+  let guardian = null;
+  if (age === 'minor') {
+    const gname = clip(v('#l-gname'), 120), gemail = clip(v('#l-gemail'), 160).toLowerCase();
+    if (gname.split(/\s+/).length < 2 || !EMAIL_RE.test(gemail) || !on('#l-gok')) return {err:'Because you\u2019re under 18, a parent or guardian has to add their full name and email and check their box.'};
+    guardian = {name:gname, email:gemail, ok:true};
+  }
+  const term = v('#l-term') || 'ongoing'; let until = null;
+  if (term === '1y') { const d = new Date(); d.setFullYear(d.getFullYear() + 1); until = d.getTime(); }
+  if (term === 'date') { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v('#l-until')); if (!m) return {err:'Pick the end date.'}; until = new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime(); if (until < Date.now() + 864e5) return {err:'The end date has to be at least a day away.'}; if (until > Date.now() + 10 * 365 * 864e5) return {err:'Pick an end date within 10 years, or choose \u201cUntil I take it down.\u201d'}; }
+  if (!on('#s-r2')) return {err:'Confirm the song is clean and fits the station guidelines.'};
+  if (!on('#l-agree') || !on('#l-esign')) return {err:'Check that you agree to the license and to signing electronically.'};
+  const nrm = s => s.toLowerCase().replace(/[^a-z\u00c0-\u024f]/g, '');
+  if (!sign || nrm(sign) !== nrm(legal)) return {err:'Type your full legal name exactly as above to sign.'};
+  const pro = ($('#s-pro') || {}).value || 'Not registered';
+  const lic = {v:LIC_V, legalName:legal, signedName:sign, minor:age === 'minor', guardian, master, company:master === 'company' ? company : '', comp, writers:comp === 'solo' ? '' : clip(v('#l-writers'), 300), samples, pro,
+    scope:{radio:true, promo:on('#l-promo'), fac:on('#l-fac'), arch:on('#l-arch')}, term, until, label:on('#l-label')};
+  lic.needsPro = needsPro(lic);
+  return {lic};
+}
+/* the public rights record a track carries (no names or contact details; the bundle is public) */
+const trackLic = (lid, l) => ({id:lid, basis:'direct', v:l.v, promo:!!(l.scope && l.scope.promo), fac:!!(l.scope && l.scope.fac), arch:!!(l.scope && l.scope.arch), until:+l.until || null, pro:!!l.needsPro, revoked:!!l.revokedAt});
+function licSummary(l, short) {
+  if (!l) return '<span class="pill redw">No license on file</span>';
+  const sc = Object.keys(LIC_SCOPES).filter(k => l.scope && l.scope[k]).map(k => LIC_SCOPES[k][0]);
+  const flags = [l.revokedAt ? '<span class="pill redw">Taken down by the artist</span>' : '', +l.until && Date.now() > +l.until ? '<span class="pill redw">License ended</span>' : '', l.minor ? '<span class="pill warn">Under 18 \u00b7 guardian signed</span>' : '', l.needsPro ? '<span class="pill warn">Needs PRO coverage</span>' : '', l.label ? '<span class="pill ok">Wants to talk about a deal</span>' : ''].filter(Boolean).join(' ');
+  if (short) return `<span class="small">License signed ${ago(l.signedAt)} \u00b7 ${esc(termLine(l))}</span> ${flags}`;
+  return `<div class="small" style="margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--panel-2);line-height:1.6"><b>License</b> v${esc(l.v)} \u00b7 signed by ${esc(l.signedName)} ${ago(l.signedAt)} \u00b7 ${esc(termLine(l))}<br>
+    Allows: ${esc(sc.join(', '))} \u00b7 Recording: ${esc(LIC_MASTER[l.master] || '')}${l.company ? ' (' + esc(l.company) + ')' : ''} \u00b7 Writing: ${esc(LIC_COMP[l.comp] || '')}${l.writers ? ' (' + esc(l.writers) + ')' : ''} \u00b7 Samples: ${esc(LIC_SAMP[l.samples] || '')} \u00b7 PRO: ${esc(l.pro || 'Not registered')}${l.minor && l.guardian ? `<br>Guardian: ${esc(l.guardian.name)} \u00b7 ${esc(l.guardian.email)}` : ''}<br>${flags}</div>`;
+}
+
+function licCrm(lid, l) {
+  const sc = Object.keys(LIC_SCOPES).filter(k => l.scope && l.scope[k]).map(k => LIC_SCOPES[k][0]).join(', ');
+  const base = location.href.split('#')[0];
+  const summary = [`Song: ${l.title}${l.artist ? ' by ' + l.artist : ''}`, `License: Restoration Radio Artist Direct License, version ${l.v}`, `You allowed: ${sc}`, `How long: ${termLine(l)}`,
+    `Recording owner: ${LIC_MASTER[l.master] || ''}${l.company ? ' (' + l.company + ')' : ''}`, `Songwriting: ${LIC_COMP[l.comp] || ''}${l.writers ? ' (' + l.writers + ')' : ''}`, `Samples and beats: ${LIC_SAMP[l.samples] || ''}`, `PRO: ${l.pro || 'Not registered'}`,
+    `Signed by: ${l.signedName}${l.minor && l.guardian ? ', with parent/guardian ' + l.guardian.name : ''}`, `Signed: ${new Date(+l.signedAt).toLocaleString('en-US', {timeZone:TZ})} Eastern`,
+    `License ID: ${lid}`, `Agreement fingerprint (SHA-256): ${l.sha || ''}`, `Read the full license: ${base}#license`, `Take the song down any time: ${base}#submit`].join('\n');
+  return {song_title:l.title, artist_name:l.artist, license_id:lid, license_version:l.v, license_summary:summary, legal_name:l.legalName, allows:sc, term:termLine(l),
+    needs_pro_coverage:l.needsPro ? 'yes' : 'no', under_18:l.minor ? 'yes' : 'no', guardian_name:l.guardian ? l.guardian.name : '', guardian_email:l.guardian ? l.guardian.email : '', label_interest:l.label ? 'yes' : 'no'};
+}
+/* artist: take a song down (ends the license) */
+function revokeModal(lid) {
+  const l = S.myLic.get(lid); if (!l) return;
+  openModal('Take this song down?', `<form id="revoke-form" class="stack" data-lid="${esc(lid)}"><p class="lede" style="margin:0">\u201c${esc(l.title)}\u201d comes off Restoration Radio and your license ends. The station stops scheduling it right away and finishes removing it within 7 days. You can submit it again later.</p>
+    <div class="field"><label for="rv-note">Anything we should know? <span class="small muted">(optional)</span></label><input class="inp" id="rv-note" maxlength="300"></div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">Keep it on</button><button class="btn red" type="submit">Take it down</button></div></form>`);
+}
+async function revokeLicense(f) {
+  const lid = f.dataset.lid, l = S.myLic.get(lid); if (!l) return; const b = f.querySelector('[type=submit]'); b.disabled = true;
+  try {
+    await S.db.doc('licenses/' + lid).update({revokedAt:Date.now(), revokeNote:clip($('#rv-note').value, 300)});
+    crm('license_revoked', {song_title:l.title, artist_name:l.artist || '', license_id:lid, note:clip($('#rv-note').value, 300)});
+    closeModal(); toast('Done. Your song is coming off the station and the license has ended.', 'ok');
+  } catch (e) { b.disabled = false; toast(errMsg(e)); }
+}
+/* Booth: apply take-downs and ended licenses to the library (idempotent; any open Booth browser does it) */
+async function boothLicenses() {
+  if (!S.me.canEdit || !S.db || !S.ready.tracks) return; if (S.licBusy) { S.licAgain = true; return; } S.licBusy = true; S.licAgain = false;
+  try {
+    for (const [lid, l] of S.licenses) {
+      if (!l.revokedAt || (l.booth && l.booth.done) || S.licDone.has(lid)) continue;
+      S.licDone.add(lid);
+      try {
+      for (const t of [...S.tracks.values()].filter(t => licOf(t).id === lid || (l.sid && t.id === l.sid))) await S.db.collection('tracks').doc(t.id).update({hidden:true, lic:{...licOf(t), revoked:true}, updatedAt:Date.now()});
+      const sub = findSub(l.uid, l.sid);
+      if (sub && sub.status !== 'removed') await updateSub(l.uid, l.sid, {status:'removed', note:'Taken down at your request. Your license has ended.'});
+      await S.db.doc('licenses/' + lid).update({booth:{done:true, at:Date.now(), by:S.me.name || ''}});
+      toast(`\u201c${l.title}\u201d was taken down by the artist and is off the station.`, 'ok');
+      } catch (e) { S.licDone.delete(lid); throw e; }
+    }
+  } catch (e) { console.warn('[rr] licenses', e); } finally { S.licBusy = false; if (S.licAgain) setTimeout(boothLicenses, 50); }
+}
+/* the public license page */
+function vLicense() {
+  return `<section style="max-width:860px"><div class="card">${licHTML(null)}</div>
+    <p class="small muted" style="margin-top:14px">Artists sign this license when they submit music. It\u2019s non-exclusive: you keep your music and can take it down any time. Questions: <span class="mono">${esc(LIC_MAIL)}</span></p></section>`;
+}
+
 /* ---------- SUBMIT ---------- */
 function vSubmit() {
   return `<section>
@@ -1694,7 +1928,7 @@ function vSubmit() {
           <li>Music that fits a faith-rooted station: gospel, Christian hip-hop, worship, R&amp;B, spoken word, testimony and more.</li>
           <li>Mastered and broadcast-ready. MP3, WAV, M4A, FLAC or AIFF.</li>
           <li>You own or control the recording and the song, or have permission from everyone who does.</li>
-        </ul><p class="small muted" style="margin-top:12px">Submitting is free. Read the full <a href="#about">artist terms</a>.</p></section>
+        </ul><p class="small muted" style="margin-top:12px">Submitting is free. Read the <a href="#license">artist license</a> you\u2019ll sign.</p></section>
       </aside>
     </div></section>`;
 }
@@ -1714,7 +1948,9 @@ function renderSubmitParts() {
     const subs = [...S.mySubs].sort((x, y) => y.ts - x.ts);
     setHTML(ms, !subs.length ? `<p class="muted">${S.mySubsReady || !S.me.id ? 'Nothing submitted yet.' : 'Loading\u2026'}</p>` : subs.map(s => {
       const st = SUB_ST[s.status] || ['', s.status]; const tr = S.tracks.get(s.sid);
-      return `<div class="sub">${artHTML(s.art)}<div><b>${esc(s.title)}</b><div class="meta">${ago(s.ts)}</div>${s.status === 'approved' && tr ? `<div class="stats"><div><b>${num(likeCount(s.sid))}</b>saves</div></div>` : ''}</div><span class="pill ${st[0]}">${esc(st[1])}</span>${s.note ? `<div class="note"><b>From the station:</b> ${esc(s.note)}</div>` : ''}</div>`; }).join(''));
+      const l = s.lid ? S.myLic.get(s.lid) : null;
+      return `<div class="sub">${artHTML(s.art)}<div><b>${esc(s.title)}</b><div class="meta">${ago(s.ts)}</div>${s.status === 'approved' && tr ? `<div class="stats"><div><b>${num(likeCount(s.sid))}</b>saves</div></div>` : ''}</div><span class="pill ${st[0]}">${esc(st[1])}</span>${s.note ? `<div class="note"><b>From the station:</b> ${esc(s.note)}</div>` : ''}
+        ${l ? `<div class="note" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">${licSummary(l, true)}<span class="sp"></span><button class="btn ghost sm" data-act="lic-view" data-id="${esc(s.lid)}">View license</button>${!l.revokedAt && s.status !== 'removed' && s.status !== 'declined' ? `<button class="btn ghost sm" data-act="lic-revoke" data-id="${esc(s.lid)}">Take it down</button>` : ''}</div>` : ''}</div>`; }).join(''));
   }
 }
 function submitForm() {
@@ -1732,20 +1968,15 @@ function submitForm() {
       : `<div class="field full"><label for="s-link">Link to the song file <span class="req">*</span></label><input class="inp" id="s-link" type="url" placeholder="https:// a Dropbox, Google Drive or SoundCloud link we can download" required><span class="hint">File uploads aren\u2019t open for your account here, so share a download link. The station uploads it if it\u2019s approved.</span></div>`}
       <div class="field full"><label for="s-story">The story behind it</label><textarea class="inp" id="s-story" maxlength="800" placeholder="What inspired it? What do you want listeners to hear? The DJ may read from this."></textarea></div>
       <div class="field full"><label for="s-credits">Credits</label><input class="inp" id="s-credits" maxlength="300" placeholder="Written by \u2026 \u00b7 Produced by \u2026 \u00b7 Mixed at \u2026"></div>
-      <div class="field"><label for="s-pro">Performing rights org</label><select class="inp" id="s-pro"><option>Not registered</option><option>ASCAP</option><option>BMI</option><option>SESAC</option><option>GMR</option><option>Other</option></select></div>
       <div class="field"><label for="s-isrc">ISRC</label><input class="inp" id="s-isrc" maxlength="15" placeholder="Optional"></div>
       <div class="field"><label for="s-spotify">Spotify link</label><input class="inp" id="s-spotify" type="url" placeholder="https://open.spotify.com/\u2026"></div>
       <div class="field"><label for="s-apple">Apple Music link</label><input class="inp" id="s-apple" type="url" placeholder="https://music.apple.com/\u2026"></div>
       <div class="field full"><label for="s-yt">YouTube link</label><input class="inp" id="s-yt" type="url" placeholder="https://youtube.com/\u2026"></div>
     </div>
     <label class="chk"><input type="checkbox" id="s-fresh">Recorded at Restoration Studios or Bible &amp; Beats</label>
-    <div class="stack" style="gap:10px;padding:14px;border-radius:12px;background:var(--panel-2)">
-      <label class="chk"><input type="checkbox" id="s-r1" required>I own or control this recording and song, or I have permission from everyone who does (co-writers, producers, featured artists).</label>
-      <label class="chk"><input type="checkbox" id="s-r2" required>The song is clean and fits the station guidelines.</label>
-      <label class="chk"><input type="checkbox" id="s-r3" required>If it\u2019s approved, I give Restoration Radio a non-exclusive, royalty-free license to stream this song on its channels and to use my name, photo and artwork to promote it. I can ask for it to be taken down at any time.</label>
-    </div>
+    ${rightsFields()}
     <div class="prog" id="s-prog" hidden><span id="s-prog-t"></span><div class="bar"><i id="s-prog-b" style="width:0"></i></div></div>
-    <div class="row"><button class="btn red" type="submit" id="s-go">${icon('upload')}Submit for review</button><span class="small muted">Nothing airs until the station approves it.</span></div>
+    <div class="row"><button class="btn red" type="submit" id="s-go">${icon('upload')}Sign and submit</button><span class="small muted">Nothing airs until the station approves it. You get a copy of the license by email.</span></div>
   </form>`;
 }
 
@@ -1761,7 +1992,7 @@ function vCrate() {
 
 /* ---------- ABOUT ---------- */
 function vAbout() {
-  const em = EMAIL_RE.test(S.config.contact || '') ? S.config.contact : 'info@restorationstudiosatl.com';
+  const em = EMAIL_RE.test(S.config.contact || '') ? S.config.contact : LIC_MAIL;
   return `<section style="max-width:860px"><h1 class="h">About Restoration Radio</h1>
     <p class="lede">Restoration Radio is a 24/7 Kingdom radio station from Atlanta: for the people, by the people. We play gospel, Christian hip-hop, worship, R&amp;B, spoken word and testimony, much of it made in our own studios and at Bible &amp; Beats, alongside independent artists who share the mission.</p>
     <p class="lede">It works like the radio you grew up with. Everyone tuned in hears the same moment. Call the request line, send a dedication, and the DJ might read it on air. Shout-outs make the station wire. Live sets take over on a schedule, and the conversation follows the music.</p>
@@ -1772,9 +2003,10 @@ function vAbout() {
       <li>Moderators may remove posts and limit access for anyone who breaks these guidelines.</li></ul></div>
     <div class="card" style="margin-top:16px"><h2>Artist terms</h2><ul class="rules" style="margin-top:10px">
       <li>Submitting is free. Every song is reviewed by the station team, and approval is at the station\u2019s discretion.</li>
-      <li>By submitting, you confirm you own or control the recording and composition, or have permission from every rights holder.</li>
-      <li>If your song is approved, you grant Restoration Radio a non-exclusive, royalty-free license to stream the recording on its channels and to use your name, likeness and artwork to promote it. You keep all ownership.</li>
-      <li>You can ask for a song to be taken off the station at any time by contacting us.</li>
+      <li>When you submit, you sign the <a href="#license">Restoration Radio Artist Direct License</a>: a non-exclusive, royalty-free permission to play your song. You choose what it covers (radio play always; promotion, facility listening and recorded shows if you want) and how long it lasts.</li>
+      <li>You keep all ownership and can license your music to anyone else. It isn\u2019t a record, publishing or distribution deal.</li>
+      <li>You can take a song down any time from Submit music, or by emailing ${esc(LIC_MAIL)}.</li>
+      <li>Artists under 18 sign with a parent or guardian.</li>
       <li>Your public profile shows the details you choose to share, including any booking email.</li></ul></div>
     <div class="card" style="margin-top:16px"><h2>Privacy</h2><p class="lede" style="margin-top:8px;font-size:16px">We keep what the app needs to work: your account id, the profile you create, your submissions and requests, comments and chat messages, and your private crate. Other listeners see your display name next to what you post. If you choose, your first name and dedication may be read on air. Live presence shows who is in the room right now and isn\u2019t stored. We don\u2019t sell data or run ad tracking.${window.RR_CRM && window.RR_CRM.on ? ' When you sign in, build an artist profile or submit a song, your name, email and those details go to the station\u2019s own contact system (GoHighLevel, run by Restoration Media Group) so the team can reply and follow up about your music. Ask us any time to be removed.' : ''}</p></div>
     <div class="card" style="margin-top:16px"><h2>Listening on a facility tablet</h2><p class="lede" style="margin-top:8px;font-size:16px">Facility mode turns a device into a listening-only player: songs cleared for facilities, large controls, and no chat, links or contact details. Switch it on in Listening settings.</p></div>
@@ -1889,15 +2121,31 @@ function cSubs() {
   return `<div class="card"><div class="card-h"><h2>Submissions</h2><span class="muted small">Nothing reaches the air until it\u2019s approved here.</span></div><div class="chips" style="margin-bottom:10px">${chips}</div>${list.length ? list.map(s => { const a = S.artists.get(s.uid) || {}; const st = SUB_ST[s.status] || ['', s.status];
     return `<div class="rev">${artHTML(s.art)}<div><b>${esc(s.title)}</b>${s.feat ? ` <span class="muted">ft. ${esc(s.feat)}</span>` : ''} <span class="pill ${st[0]}">${esc(st[1])}</span><div class="meta">${esc(a.name || nameOf(s.uid))} \u00b7 ${esc(s.genre || '')} \u00b7 ${s.dur ? mmss(s.dur) : 'length unknown'} \u00b7 sent ${ago(s.ts)}${s.fresh ? ' \u00b7 <span style="color:var(--red-hi)">Recorded with us</span>' : ''}</div>
       ${blob(s.audio) ? `<audio controls preload="none" src="${esc(blob(s.audio))}"></audio>` : https(s.link) ? `<p class="small" style="margin-top:8px">Song link: <a href="${esc(https(s.link))}" target="_blank" rel="noopener">${esc(clip(s.link, 70))}</a> \u00b7 attach the file when you approve.</p>` : '<p class="small muted">No audio attached.</p>'}
-      ${s.story ? `<p class="small" style="margin-top:8px;color:var(--fg-2)">${esc(clip(s.story, 400))}</p>` : ''}<p class="small muted" style="margin-top:6px">${esc([s.credits, s.pro && s.pro !== 'Not registered' ? 'PRO: ' + s.pro : '', s.isrc ? 'ISRC ' + s.isrc : ''].filter(Boolean).join(' \u00b7 '))}</p>${s.note ? `<p class="small" style="margin-top:6px"><b>Note sent:</b> ${esc(s.note)}</p>` : ''}</div>
+      ${s.story ? `<p class="small" style="margin-top:8px;color:var(--fg-2)">${esc(clip(s.story, 400))}</p>` : ''}${s.lid ? licSummary(S.licenses.get(s.lid)) + `<button class="btn ghost sm" style="margin-top:6px" data-act="lic-view" data-id="${esc(s.lid)}">Read the signed license</button>` : '<p class="small" style="margin-top:8px"><span class="pill redw">No license on file</span> Sent before artist licenses started. Ask the artist to send it again so they can sign, or set the rights yourself when you approve.</p>'}<p class="small muted" style="margin-top:6px">${esc([s.credits, s.pro && s.pro !== 'Not registered' ? 'PRO: ' + s.pro : '', s.isrc ? 'ISRC ' + s.isrc : ''].filter(Boolean).join(' \u00b7 '))}</p>${s.note ? `<p class="small" style="margin-top:6px"><b>Note sent:</b> ${esc(s.note)}</p>` : ''}</div>
       <div class="acts">${s.status === 'review' || s.status === 'changes' ? `<button class="btn red sm" data-act="approve" data-uid="${esc(s.uid)}" data-sid="${esc(s.sid)}">${icon('check')}Approve</button><button class="btn sm" data-act="decide" data-v="changes" data-uid="${esc(s.uid)}" data-sid="${esc(s.sid)}">Ask for changes</button><button class="btn ghost sm" data-act="decide" data-v="declined" data-uid="${esc(s.uid)}" data-sid="${esc(s.sid)}">Pass</button>` : s.status === 'approved' && S.tracks.has(s.sid) ? `<button class="btn sm" data-act="edit-track" data-id="${esc(s.sid)}">${icon('edit')}Edit song</button>` : s.status === 'declined' ? `<button class="btn ghost sm" data-act="decide" data-v="review" data-uid="${esc(s.uid)}" data-sid="${esc(s.sid)}">Reopen</button>` : ''}</div></div>`; }).join('')
     : `<div class="empty"><h3>${S.subFilter === 'review' ? 'All caught up' : 'Nothing here'}</h3>${S.subFilter === 'review' ? '<p>New submissions land here.</p>' : ''}</div>`}</div>`;
 }
+/* rights problems the Booth should see, newest first */
+function rightsIssues() {
+  const H = S.config.held || {}, pro = H.ascap || H.bmi || H.sesac || H.gmr, out = [], soon = Date.now() + 30 * 864e5;
+  for (const t of S.tracks.values()) {
+    const L = licOf(t), n = `\u201c${t.title}\u201d (${artistName(t)})`;
+    if (!L.basis) out.push(['redw', n + ' has no rights on file. Open it and set the rights basis.', t.id]);
+    else if (L.revoked) continue;
+    else if (+L.until && Date.now() > +L.until) out.push(['', n + '\u2019s rights ended ' + fmtDate(L.until) + ', so it no longer plays.', t.id]);
+    else if (+L.until && +L.until < soon) out.push(['warn', n + '\u2019s rights end ' + fmtDate(L.until) + '.', t.id]);
+    if (L.basis === 'blanket' && !(H.sx && pro)) out.push(['redw', n + ' relies on the station\u2019s licenses, but Settings doesn\u2019t show both a SoundExchange license and a PRO license.', t.id]);
+    if (L.pro && !pro && !L.revoked) out.push(['warn', n + ' needs PRO coverage for part of the song, but Settings shows no PRO license.', t.id]);
+  }
+  return out;
+}
 function cLibrary() {
   const ap = [...S.tracks.values()].sort((a, b) => (b.approvedAt || 0) - (a.approvedAt || 0));
+  const iss = rightsIssues();
   const rq = new Map(); for (const r of S.reqs) for (const i of r.items) rq.set(i.tid, (rq.get(i.tid) || 0) + 1);
   return `<div class="card"><div class="card-h"><h2>Station library</h2><div class="row"><button class="btn ghost sm" data-act="add-track">${icon('plus')}Add one song</button><button class="btn red sm" data-act="bulk-up">${icon('upload')}Upload songs</button></div></div>
-    ${ap.length ? `<div class="scroll"><table class="t stack"><thead><tr><th>Song</th><th>Artist</th><th>Rotation</th><th>Tags</th><th class="num">Saves</th><th class="num">Requests</th><th></th></tr></thead><tbody>${ap.map(t => `<tr><td data-l="Song"><div class="row" style="flex-wrap:nowrap">${artHTML(t.art, 'mini-art')}<span><b>${esc(t.title)}</b><br><span class="muted small">${mmss(durOf(t))}${t.inside ? ' \u00b7 facility-cleared' : ''}</span></span></div></td><td data-l="Artist">${esc(artistName(t))}</td><td data-l="Rotation">${t.hidden ? 'Paused' : ['', 'Light', 'Medium', 'Heavy'][+t.weight || 2] || 'Medium'}${t.fresh ? ' \u00b7 fresh' : ''}</td><td data-l="Tags">${esc((t.tags || []).join(', '))}</td><td class="num" data-l="Saves">${num(likeCount(t.id))}</td><td class="num" data-l="Requests">${num(rq.get(t.id) || 0)}</td><td><div class="row" style="flex-wrap:nowrap">${playable(t) ? `<button class="btn ghost sm" data-act="lib-next" data-id="${esc(t.id)}">Play next</button>` : ''}<button class="btn ghost sm" data-act="edit-track" data-id="${esc(t.id)}">${icon('edit')}Edit</button></div></td></tr>`).join('')}</tbody></table></div>`
+    ${iss.length ? `<div class="stack" style="gap:6px;margin-bottom:14px;padding:12px 14px;border-radius:12px;background:var(--panel-2)"><b>Rights check \u00b7 ${plural(iss.length, 'item')}</b>${iss.slice(0, 12).map(([c, m, id]) => `<div class="row" style="justify-content:space-between;flex-wrap:nowrap;gap:10px"><span class="small"><span class="pill ${c}" style="margin-right:6px">${c === 'redw' ? 'Fix' : c === 'warn' ? 'Soon' : 'Ended'}</span>${esc(m)}</span><button class="btn ghost sm" data-act="edit-track" data-id="${esc(id)}">Open</button></div>`).join('')}</div>` : ap.length ? '<p class="small muted" style="margin:0 0 12px"><span class="pill ok">Rights check</span> Every song has rights on file.</p>' : ''}
+    ${ap.length ? `<div class="scroll"><table class="t stack"><thead><tr><th>Song</th><th>Artist</th><th>Rights</th><th>Rotation</th><th>Tags</th><th class="num">Saves</th><th class="num">Requests</th><th></th></tr></thead><tbody>${ap.map(t => `<tr><td data-l="Song"><div class="row" style="flex-wrap:nowrap">${artHTML(t.art, 'mini-art')}<span><b>${esc(t.title)}</b><br><span class="muted small">${mmss(durOf(t))}${t.inside ? ' \u00b7 facility-cleared' : ''}</span></span></div></td><td data-l="Artist">${esc(artistName(t))}</td><td data-l="Rights">${(() => { const L = licOf(t); return !L.basis ? '<span class="pill redw">None</span>' : L.revoked ? '<span class="pill">Taken down</span>' : +L.until && Date.now() > +L.until ? '<span class="pill">Ended</span>' : `<span class="pill ${L.basis === 'blanket' ? 'warn' : 'ok'}">${{direct:'Artist license', owned:'Ours', signed:'Agreement', blanket:'Station licenses'}[L.basis] || L.basis}</span>`; })()}</td><td data-l="Rotation">${t.hidden ? 'Paused' : ['', 'Light', 'Medium', 'Heavy'][+t.weight || 2] || 'Medium'}${t.fresh ? ' \u00b7 fresh' : ''}</td><td data-l="Tags">${esc((t.tags || []).join(', '))}</td><td class="num" data-l="Saves">${num(likeCount(t.id))}</td><td class="num" data-l="Requests">${num(rq.get(t.id) || 0)}</td><td><div class="row" style="flex-wrap:nowrap">${playable(t) ? `<button class="btn ghost sm" data-act="lib-next" data-id="${esc(t.id)}">Play next</button>` : ''}<button class="btn ghost sm" data-act="edit-track" data-id="${esc(t.id)}">${icon('edit')}Edit</button></div></td></tr>`).join('')}</tbody></table></div>`
     : '<div class="empty"><h3>No songs yet</h3><p>Press Upload songs to add a whole folder of music at once, or approve submissions.</p><button class="btn red" data-act="bulk-up">' + icon('upload') + 'Upload songs</button></div>'}</div>`;
 }
 function cArtists() {
@@ -1920,7 +2168,10 @@ function cCommunity() {
 function cStation() {
   const c = S.config; const L = c.links || {};
   return `<form class="card stack" id="station-form"><h2>Station settings</h2>
-    <div class="field"><label for="st-contact">Station contact email</label><input class="inp" id="st-contact" type="email" value="${esc(c.contact || '')}" placeholder="info@restorationstudiosatl.com"></div>
+    <div class="field"><label for="st-contact">Station contact email</label><input class="inp" id="st-contact" type="email" value="${esc(c.contact || '')}" placeholder="${esc(LIC_MAIL)}"></div>
+    <h3 style="margin-top:8px">Licenses the station holds</h3>
+    <p class="small muted" style="margin:-4px 0 4px">Check only what the station has actually signed and paid for. Songs from artists who signed the artist license don\u2019t need these. Songs on \u201cstation\u2019s licenses only\u201d need SoundExchange plus the PROs for their writers.</p>
+    <div class="row" style="flex-wrap:wrap;gap:14px">${[['sx','SoundExchange (webcasting)'],['ascap','ASCAP'],['bmi','BMI'],['sesac','SESAC'],['gmr','GMR']].map(([k, n]) => `<label class="chk"><input type="checkbox" id="held-${k}" ${(c.held || {})[k] ? 'checked' : ''}>${esc(n)}</label>`).join('')}</div>
     <h3 style="margin-top:8px">More Restoration links</h3>
     <div class="fgrid">${[['studios','Restoration Studios (Book a session)'],['biblebeats','Bible & Beats'],['studiogrind','Studio Grind Academy'],['records','Restoration Records'],['films','Restoration Films'],['give','Give to Restore Life']].map(([k, n]) => `<div class="field"><label for="ln-${k}">${esc(n)}</label><input class="inp" id="ln-${k}" type="url" value="${esc(L[k] || '')}" placeholder="https://"></div>`).join('')}</div>
     <div class="row"><button class="btn red" type="submit">${icon('check')}Save settings</button></div></form>
@@ -1989,7 +2240,36 @@ async function saveArtist(f) {
     closeModal(); toast('Profile saved.', 'ok');
   } catch (e) { toast(errMsg(e)); btn.disabled = false; $('#a-prog').hidden = true; }
 }
-function trackFields(t = {}, withArtist) {
+/* the Booth's rights panel for one song: the artist's signed license, or the basis the Booth records */
+function rightsBooth(t, sub) {
+  const L = licOf(t), lid = sub ? sub.lid : L.basis === 'direct' ? L.id : '', lic = lid ? S.licenses.get(lid) : null;
+  if (lid) {
+    if (!lic) return `<div class="field full"><span class="lbl">Rights</span><p class="small muted">Loading the signed license\u2026</p><input type="hidden" id="t-lid" value="${esc(lid)}"></div>`;
+    const ended = lic.revokedAt || (+lic.until && Date.now() > +lic.until);
+    return `<div class="field full"><span class="lbl">Rights</span>${licSummary(lic)}<button type="button" class="btn ghost sm" style="margin-top:6px;align-self:flex-start" data-act="lic-view" data-id="${esc(lid)}">Read the signed license</button>
+      ${ended ? '<p class="small" style="color:var(--red-hi);margin-top:6px">This license has ended, so the song can\u2019t be on the station.</p>' : ''}
+      ${lic.needsPro && !ended ? `<label class="chk" style="margin-top:8px"><input type="checkbox" id="t-procov" ${L.proOk ? 'checked' : ''}><span>The station\u2019s own ASCAP, BMI, SESAC or GMR licenses cover the parts of this song the artist couldn\u2019t license <span class="small muted">(needed because not every writer agreed, it\u2019s a cover, or a writer is with SESAC, GMR or another society)</span></span></label>` : ''}
+      <input type="hidden" id="t-lid" value="${esc(lid)}"></div>`;
+  }
+  return `<div class="field full"><label for="t-basis">Rights basis <span class="req">*</span></label><select class="inp" id="t-basis"><option value="">How does the station have the right to play it?</option>${['owned', 'signed', 'blanket'].map(k => `<option value="${k}" ${L.basis === k ? 'selected' : ''}>${esc(BASIS[k])}</option>`).join('')}</select><span class="hint">Songs on \u201cstation\u2019s licenses only\u201d play live, but can\u2019t be played on demand, requested, or listed before they air.</span></div>
+    <div class="field"><label for="t-luntil">Rights end date</label><input class="inp" id="t-luntil" type="date" value="${+L.until ? new Date(+L.until).toISOString().slice(0, 10) : ''}"><span class="hint">Leave empty if there\u2019s no end date.</span></div>
+    <div class="field"><span class="lbl">Also allowed</span><label class="chk"><input type="checkbox" id="t-lpromo" ${L.promo !== false ? 'checked' : ''}>Promotion</label><label class="chk"><input type="checkbox" id="t-lfac" ${L.fac !== false ? 'checked' : ''}>Facility listening</label></div>`;
+}
+/* read the rights panel; returns {lic} or {err} */
+function readBoothRights() {
+  const lidEl = $('#t-lid');
+  if (lidEl && lidEl.value) {
+    const lid = lidEl.value, l = S.licenses.get(lid);
+    if (!l) return {err:'The signed license is still loading. Try again in a moment.'};
+    if (l.revokedAt || (+l.until && Date.now() > +l.until)) return {err:'This license has ended, so the song can\u2019t go on the station.'};
+    if (l.needsPro && !($('#t-procov') || {}).checked) return {err:'Confirm the station\u2019s PRO licenses cover this song, or ask the artist to get every writer to agree first.'};
+    return {lic:{...trackLic(lid, l), proOk:!!l.needsPro}};
+  }
+  const basis = ($('#t-basis') || {}).value; if (!basis) return {err:'Choose the rights basis for this song.'};
+  const u = ($('#t-luntil') || {}).value; const until = /^\d{4}-\d{2}-\d{2}$/.test(u || '') ? new Date(u + 'T23:59:59').getTime() : null;
+  return {lic:{basis, promo:!!$('#t-lpromo').checked, fac:!!$('#t-lfac').checked, until, by:clip(S.me.name, 60), at:Date.now()}};
+}
+function trackFields(t = {}, withArtist, sub) {
   const opts = [...S.artists.values()].sort((a, b) => (a.name || '').localeCompare(b.name || '')).map(a => `<option value="${esc(a.id)}" ${t.aid === a.id ? 'selected' : ''}>${esc(a.name || 'Unnamed')}</option>`).join('');
   return `<div class="fgrid">
     ${withArtist ? `<div class="field"><label for="t-aid">Artist <span class="req">*</span></label><select class="inp" id="t-aid">${opts}</select></div>` : ''}
@@ -2002,11 +2282,12 @@ function trackFields(t = {}, withArtist) {
     <div class="field full"><label for="t-story">Story behind the song</label><textarea class="inp" id="t-story" maxlength="800">${esc(t.story || '')}</textarea></div>
     <div class="field full"><label for="t-credits">Credits</label><input class="inp" id="t-credits" maxlength="300" value="${esc(t.credits || '')}"></div>
     ${[['spotify','Spotify'],['apple','Apple Music'],['yt','YouTube']].map(([k, n]) => `<div class="field"><label for="t-${k}">${n} link</label><input class="inp" id="t-${k}" type="url" value="${esc((t.links || {})[k] || '')}" placeholder="https://"></div>`).join('')}
+    ${rightsBooth(t, sub)}
     ${S.assets ? `<div class="field full"><span class="lbl">Audio ${blob(t.audio) ? '' : '<span class="req">*</span>'}</span><label class="drop ${blob(t.audio) ? 'has' : ''}" for="t-audio">${icon('note')}<b>${blob(t.audio) ? 'Replace audio' : 'Choose the audio file'}</b><span>${t.dur ? 'Current length ' + mmss(t.dur) : 'MP3, WAV, M4A, FLAC or AIFF'}</span></label><input type="file" id="t-audio" accept="audio/*,.mp3,.wav,.m4a,.flac,.aif,.aiff,.webm" hidden></div>
       <div class="field full"><span class="lbl">Cover art</span><label class="drop ${blob(t.art) ? 'has' : ''}" for="t-art">${icon('upload')}<b>${blob(t.art) ? 'Replace cover art' : 'Choose cover art'}</b><span>Square JPG or PNG</span></label><input type="file" id="t-art" accept="image/png,image/jpeg,image/webp" hidden></div>` : '<p class="lock full">File uploads need editor access on this device.</p>'}
   </div>
   <div class="stack" style="gap:8px"><label class="chk"><input type="checkbox" id="t-fresh" ${t.fresh ? 'checked' : ''}>Fresh from the booth (extra spins for its first 72 hours)</label>
-  <label class="chk"><input type="checkbox" id="t-inside" ${t.inside ? 'checked' : ''}>Cleared for facility tablets</label>
+  <label class="chk"><input type="checkbox" id="t-inside" ${t.inside ? 'checked' : ''}>Cleared for facility tablets <span class="small muted">(only if the rights allow facility listening)</span></label>
   <label class="chk"><input type="checkbox" id="t-hidden" ${t.hidden ? 'checked' : ''}>Pause from the station</label></div>
   <div class="prog" id="t-prog" hidden><span id="t-prog-t"></span><div class="bar"><i id="t-prog-b" style="width:0"></i></div></div>`;
 }
@@ -2014,7 +2295,7 @@ function trackModal(id, sub) {
   const t = id ? (S.tracks.get(id) || {}) : sub ? {...sub, aid:sub.uid, tags:subTags(sub), links:sub.links} : {};
   openModal(sub ? 'Approve for the station' : id ? 'Edit song' : 'Add an in-house song', `<form id="track-form" class="stack" data-id="${esc(id || (sub && sub.sid) || '')}" data-uid="${esc(sub ? sub.uid : '')}" data-mode="${sub ? 'approve' : id ? 'edit' : 'add'}">
     ${sub && !blob(sub.audio) && https(sub.link) ? `<div class="lock">Download the song from <a href="${esc(https(sub.link))}" target="_blank" rel="noopener">the artist\u2019s link</a>, then attach it below.</div>` : ''}
-    ${trackFields(t, !id && !sub)}
+    ${trackFields(t, !id && !sub, sub)}
     ${sub ? `<div class="field"><label for="t-note">Note to the artist</label><input class="inp" id="t-note" maxlength="300" placeholder="Welcome to the station!"></div>` : ''}
     ${!id ? `<label class="chk"><input type="checkbox" id="t-next" ${sub && sub.fresh ? 'checked' : ''}><span><b>Put it on air next</b><br><span class="small muted">Adds it to the program log right after the current song.</span></span></label>` : ''}
     <div class="mfoot">${id ? `<button type="button" class="btn ghost" data-act="remove-track" data-id="${esc(id)}">${icon('trash')}Remove from station</button>` : ''}<span class="sp"></span><button type="button" class="btn ghost" data-act="close-modal">Cancel</button><button class="btn red" type="submit">${icon('check')}${sub ? 'Approve' : 'Save song'}</button></div></form>`, {wide:true});
@@ -2042,6 +2323,7 @@ function bulkModal() {
       <div class="field"><label for="b-genre">Genre</label><select class="inp" id="b-genre">${GENRES.map(g => `<option>${esc(g)}</option>`).join('')}</select></div>
       <div class="field"><label for="b-weight">Rotation weight</label><select class="inp" id="b-weight"><option value="1">Light</option><option value="2" selected>Medium</option><option value="3">Heavy</option></select></div>
       <div class="field full"><label for="b-tags">Tags</label><input class="inp" id="b-tags" maxlength="200" placeholder="bible-beats, spoken, testimony"><span class="hint">Shows with a tag play these songs during their slot.</span></div>
+      <div class="field full"><label for="b-basis">Rights for these songs <span class="req">*</span></label><select class="inp" id="b-basis"><option value="">How does the station have the right to play them?</option>${['owned', 'signed', 'blanket'].map(k => `<option value="${k}">${esc(BASIS[k])}</option>`).join('')}</select><span class="hint">Outside artists who haven\u2019t signed with us should submit through Submit music, so they sign the artist license.</span></div>
       <div class="field full"><span class="lbl">Cover art for all of them (optional)</span><label class="drop" for="b-art">${icon('upload')}<b>Choose cover art</b><span>Square JPG or PNG</span></label><input type="file" id="b-art" accept="image/png,image/jpeg,image/webp" hidden></div>
     </div>
     <p class="small muted" style="margin:0">Songs go on the station as soon as each one finishes. You can fix any title, artist or art later with Edit. Keep this window open until it says done.</p>
@@ -2061,6 +2343,8 @@ function bulkList() {
 }
 async function bulkUpload(f) {
   const files = [...$('#b-files').files]; if (!files.length) return;
+  const basis = $('#b-basis').value; if (!basis) { toast('Choose the rights for these songs first.'); return; }
+  const blic = {basis, promo:true, fac:true, until:null, by:clip(S.me.name, 60), at:Date.now()};
   const go = $('#b-go'); go.disabled = true; $$('#bulk-form input, #bulk-form select').forEach(x => x.disabled = true);
   const pick = $('#b-aid').value, newName = clip($('#b-new').value, 80).trim(), genre = $('#b-genre').value, weight = +$('#b-weight').value || 2;
   const tags = [...new Set($('#b-tags').value.split(',').map(x => x.trim().toLowerCase().replace(/[^a-z0-9-]/g, '')).filter(Boolean))].slice(0, 12);
@@ -2086,7 +2370,7 @@ async function bulkUpload(f) {
       const dur = r.dur || await probeDuration(blob(audio));
       const now = Date.now();
       await S.db.collection('tracks').doc('t-' + rid()).set({title:clip(nm.title, 120) || 'Untitled', aid, feat:'', genre, year:'', weight, tags, story:'', credits:'', links:{}, audio, art, dur, peaks:r.peaks || [],
-        fresh:false, inside:false, hidden:false, approvedAt:now, updatedAt:now});
+        fresh:false, inside:false, hidden:false, lic:blic, approvedAt:now, updatedAt:now});
       done++; st(i, 'On the station', 'ok');
     } catch (e) { bad++; st(i, errMsg(e), 'bad'); }
   }
@@ -2099,6 +2383,7 @@ async function saveTrack(f) {
   const title = clip($('#t-title').value, 120); if (!title) { $('#t-title').focus(); return; }
   const aid = mode === 'add' ? ($('#t-aid') || {}).value : mode === 'approve' ? f.dataset.uid : prev.aid;
   if (!aid) { toast('Add an artist first.'); return; }
+  const RB = readBoothRights(); if (RB.err) { toast(RB.err); return; }
   const playNext = $('#t-next') && $('#t-next').checked;
   const btn = f.querySelector('[type=submit]'); btn.disabled = true;
   const pr = (t, p) => { $('#t-prog').hidden = false; $('#t-prog-t').textContent = t; $('#t-prog-b').style.width = p + '%'; };
@@ -2115,7 +2400,7 @@ async function saveTrack(f) {
     const doc = {...prev, title, aid, feat:clip($('#t-feat').value, 120), genre:$('#t-genre').value, year:clip($('#t-year').value.replace(/\D/g, ''), 4), weight:+$('#t-weight').value || 2,
       tags:[...new Set($('#t-tags').value.split(',').map(x => x.trim().toLowerCase().replace(/[^a-z0-9-]/g, '')).filter(Boolean))].slice(0, 12),
       story:clip($('#t-story').value, 800), credits:clip($('#t-credits').value, 300), links, audio, art, dur, peaks,
-      fresh:$('#t-fresh').checked, inside:$('#t-inside').checked, hidden:$('#t-hidden').checked, approvedAt:prev.approvedAt || Date.now(), updatedAt:Date.now()};
+      fresh:$('#t-fresh').checked, inside:$('#t-inside').checked && RB.lic.fac !== false, hidden:$('#t-hidden').checked, lic:RB.lic, approvedAt:prev.approvedAt || Date.now(), updatedAt:Date.now()};
     if (sub) Object.assign(doc, {pro:sub.pro || '', isrc:sub.isrc || '', sid:sub.sid, uid:sub.uid});
     delete doc.id;
     pr('Saving\u2026', 97);
@@ -2244,6 +2529,9 @@ const ACT = {
   'del-cmt':async el => { try { await S.db.collection('comments').doc(el.dataset.id).delete(); toast('Deleted.', 'ok'); if (el.dataset.reload) loadMod(); } catch (e) { toast(errMsg(e)); } },
   'del-chat':async el => { try { await S.db.collection('chat').doc(el.dataset.id).delete(); if (el.dataset.reload) loadMod(); } catch (e) { toast(errMsg(e)); } },
   'play-demand':el => playDemand(el.dataset.id),
+  'lic-read':() => licenseModal(null),
+  'lic-view':el => licenseModal(el.dataset.id),
+  'lic-revoke':el => revokeModal(el.dataset.id),
   follow:async el => { const s = new Set(S.crate.artists); const on = s.has(el.dataset.id); on ? s.delete(el.dataset.id) : s.add(el.dataset.id); if (await saveCrate({artists:[...s]})) { toast(on ? 'Unfollowed.' : 'Following. Find them in your crate.', 'ok'); refresh(); } },
   remind:async el => { const s = new Set(S.crate.shows); const on = s.has(el.dataset.id); on ? s.delete(el.dataset.id) : s.add(el.dataset.id); if (await saveCrate({shows:[...s]})) { toast(on ? 'Reminder removed.' : 'We\u2019ll remind you here when it goes live.', 'ok'); refresh(); } },
   afilter:el => { S.afilter = el.dataset.v; $$('[data-act=afilter]').forEach(b => b.classList.toggle('on', b.dataset.v === S.afilter)); renderArtistGrid(); },
@@ -2319,6 +2607,7 @@ document.addEventListener('change', e => {
   if (id === 'set-dj') { S.autoDJ = e.target.checked; lsSet('rr.dj', S.autoDJ ? '1' : '0'); }
   if (id === 'set-fac') { S.facility = e.target.checked; lsSet('rr.fac', S.facility ? '1' : '0'); applyFacility(); cycCache.clear(); S.onAir = onAir(); if (P.mode === 'live') syncLive(true); renderView(false); }
   if (id === 'b-files') bulkList();
+  if (['l-age', 'l-master', 'l-comp', 'l-term'].includes(id)) rightsToggle();
   if (['s-audio','s-art','t-audio','t-art','a-photo','b-art'].includes(id)) { const f = e.target.files[0]; const lab = $(`label[for=${id}]`); if (f && lab) { lab.classList.add('has'); lab.querySelector('b').textContent = f.name; lab.querySelector('span').textContent = (f.size / 1048576).toFixed(1) + ' MB \u00b7 ready'; } }
 });
 for (const ev of ['dragover','dragleave','drop']) document.addEventListener(ev, e => {
@@ -2353,6 +2642,7 @@ document.addEventListener('submit', async e => {
   if (f.id === 'track-form') saveTrack(f);
   if (f.id === 'bulk-form') bulkUpload(f);
   if (f.id === 'sub-form') submitSong(f);
+  if (f.id === 'revoke-form') revokeLicense(f);
   if (f.id === 'decide-form') { const b = f.querySelector('[type=submit]'); b.disabled = true; try { await updateSub(f.dataset.uid, f.dataset.sid, {status:f.dataset.v, note:clip($('#d-note').value, 300)}); crmDecision(findSub(f.dataset.uid, f.dataset.sid), f.dataset.v, clip($('#d-note').value, 300)); closeModal(); toast('Decision sent.', 'ok'); } catch (er) { b.disabled = false; toast(errMsg(er)); } }
   if (f.id === 'show-form') {
     const id = f.dataset.id || rid('s'); const name = clip($('#sh-name').value, 80); if (!name) return;
@@ -2379,7 +2669,7 @@ document.addEventListener('submit', async e => {
     if (bad.length) { toast('Use full https:// links.'); return; }
     const contact = clip($('#st-contact').value, 120); if (contact && !EMAIL_RE.test(contact)) { toast('Check the contact email.'); return; }
     const base = {...S.config}; delete base.id;
-    try { await S.db.doc('station/config').set({...base, contact, links, updatedAt:Date.now()}); toast('Settings saved.', 'ok'); } catch (er) { toast(errMsg(er)); }
+    try { const held = Object.fromEntries(['sx','ascap','bmi','sesac','gmr'].map(k => [k, !!($('#held-' + k) || {}).checked])); await S.db.doc('station/config').set({...base, contact, links, held, updatedAt:Date.now()}); toast('Settings saved.', 'ok'); } catch (er) { toast(errMsg(er)); }
   }
   if (f.id === 'ghl-form') {
     const loc = $('#ghl-loc').value.trim(), tok = $('#ghl-token').value.trim();
@@ -2403,8 +2693,8 @@ async function submitSong(f) {
   const miss = [];
   if (!title) miss.push('song title');
   if (S.assets ? !af : !link) miss.push(S.assets ? 'audio file' : 'https:// link to the song');
-  if (!$('#s-r1').checked || !$('#s-r2').checked || !$('#s-r3').checked) miss.push('the three confirmations');
   if (miss.length) { toast('Still needed: ' + miss.join(', ') + '.'); return; }
+  const R = readRights(); if (R.err) { toast(R.err); return; }
   if (!S.mySubsReady) { toast('Your submissions are still loading. Try again in a moment.'); return; }
   const btn = $('#s-go'); btn.disabled = true;
   const pr = (t, p) => { $('#s-prog').hidden = false; $('#s-prog-t').textContent = t; $('#s-prog-b').style.width = p + '%'; };
@@ -2414,13 +2704,20 @@ async function submitSong(f) {
     const imf = $('#s-art') && $('#s-art').files[0];
     if (imf) { pr('Uploading cover art\u2026', 92); art = await uploadAsset(await prepareImage(imf), 'image/jpeg'); }
     const links = {}; for (const k of ['spotify','apple','yt']) { const v = https($('#s-' + k).value); if (v) links[k] = v; }
-    const item = {sid:'t-' + rid(), contact:crmEmail(), title, feat:clip($('#s-feat').value, 120), genre:$('#s-genre').value, year:clip($('#s-year').value.replace(/\D/g, ''), 4), story:clip($('#s-story').value, 800), credits:clip($('#s-credits').value, 300), pro:$('#s-pro').value, isrc:clip($('#s-isrc').value, 15).toUpperCase(), links, audio, link, art, dur, peaks, fresh:$('#s-fresh').checked, rights:true, status:'review', note:'', ts:Date.now()};
+    const sid = 't-' + rid(), lid = 'l-' + rid(), aname = (S.artists.get ? (S.artists.get(S.me.id) || {}).name : '') || S.me.name || '';
+    const lic = {...R.lic, uid:S.me.id, sid, title, artist:aname, email:crmEmail(), signedAt:Date.now(), ua:clip(navigator.userAgent, 200), tz:clip((Intl.DateTimeFormat().resolvedOptions() || {}).timeZone, 60)};
+    lic.sha = await sha256(licPlain({...lic, sha:'', id:lid}));
+    pr('Signing the license\u2026', 95);
+    await S.db.collection('licenses').doc(lid).set(lic);
+    const item = {sid, lid, lic:{v:lic.v, until:lic.until, term:lic.term, needsPro:lic.needsPro, minor:lic.minor, scope:lic.scope}, contact:crmEmail(), title, feat:clip($('#s-feat').value, 120), genre:$('#s-genre').value, year:clip($('#s-year').value.replace(/\D/g, ''), 4), story:clip($('#s-story').value, 800), credits:clip($('#s-credits').value, 300), pro:$('#s-pro').value, isrc:clip($('#s-isrc').value, 15).toUpperCase(), links, audio, link, art, dur, peaks, fresh:$('#s-fresh').checked, rights:true, status:'review', note:'', ts:Date.now()};
     pr('Sending to the station\u2026', 97);
     await S.db.doc('subs/' + S.me.id).set({items:[...S.mySubs, item].slice(-40), ts:Date.now()});
-    crm('song_submitted', {song_title:title, genre:item.genre, artist_name:(S.artists.get ? (S.artists.get(S.me.id) || {}).name : '') || S.me.name || ''});
-    f.reset(); $$('#sub-form label.drop').forEach(l => l.classList.remove('has')); $('#s-prog').hidden = true;
+    crm('song_submitted', {song_title:title, genre:item.genre, artist_name:aname});
+    crm('license_signed', licCrm(lid, lic));
+    if (lic.minor && lic.guardian) crm('license_guardian', {...licCrm(lid, lic), email:lic.guardian.email, full_name:lic.guardian.name});
+    f.reset(); rightsToggle(); $$('#sub-form label.drop').forEach(l => l.classList.remove('has')); $('#s-prog').hidden = true;
     const sw = $('#sub-wrap'); sw.dataset.s = ''; renderSubmitParts();
-    toast('Submitted. The station team will listen and you\u2019ll see the status here.', 'ok');
+    toast('Signed and submitted. Your copy of the license is on its way by email, and you\u2019ll see the status here.', 'ok');
   } catch (e) { $('#s-prog').hidden = true; toast(errMsg(e)); }
   btn.disabled = false;
 }

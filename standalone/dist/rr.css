@@ -570,6 +570,11 @@ body.facility .reqline,body.facility [data-act=request]{display:none!important}
 @media (max-width:360px){.reacts.mini{flex-wrap:wrap}}
 @media (max-width:600px){.seg button{flex:1 1 auto;padding:0 8px;font-size:14px}}
 
+/* rights & license */
+.linkbtn{background:none;border:0;padding:0;font:inherit;color:var(--red-hi);text-decoration:underline;cursor:pointer}
+.rights legend{font-size:17px}
+.rights .chk span .small{display:inline-block;margin-top:2px}
+
 /* standalone host */
 html.rr-on,html.rr-on body{margin:0!important;padding:0!important;background:#0a0a0b!important;overflow-x:hidden}
 html.rr-on body>:not(.rr-keep):not(script):not(style):not(link){display:none!important}
