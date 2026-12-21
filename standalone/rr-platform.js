@@ -422,15 +422,23 @@
     /* CRM outbox -> GoHighLevel contacts */
     var box = [];
     F.onSnapshot(F.query(F.collection(fs, 'outbox'), F.orderBy('ts', 'asc'), F.limit(25)), function (s) { box = s.docs.map(function (d) { return {ref: d.ref, v: d.data()}; }); SYNC.outbox = box.length; drainOutbox(); poke(); }, function () {});
-    var boxBusy = false;
+    /* Events that arrive while a drain is running are picked up by a rerun right after it, never left waiting */
+    var boxBusy = false, boxAgain = false, boxDone = {};
     async function drainOutbox() {
-      if (boxBusy || !SYNC.connected) return; boxBusy = true;
+      if (!SYNC.connected) return;
+      if (boxBusy) { boxAgain = true; return; }
+      boxBusy = true;
+      var authStop = false;
       try {
-        for (var it of box.slice()) {
-          if ((it.v.tries || 0) >= 5) continue;
-          try { await sendToCrm(it.v); await F.deleteDoc(it.ref); SYNC.lastOk = Date.now(); }
-          catch (e) { SYNC.lastError = 'CRM: ' + ((e && e.message) || (e && e.code) || 'failed'); await F.updateDoc(it.ref, {tries: (it.v.tries || 0) + 1, err: String((e && e.message) || (e && e.code) || '').slice(0, 300)}).catch(function () {}); if (e && e.code === 'ghl_auth') break; }
-        }
+        do {
+          boxAgain = false;
+          for (var it of box.slice()) {
+            var id = it.ref.id;
+            if (boxDone[id] || (it.v.tries || 0) >= 5) continue;
+            try { await sendToCrm(it.v); boxDone[id] = 1; await F.deleteDoc(it.ref); SYNC.lastOk = Date.now(); }
+            catch (e) { SYNC.lastError = 'CRM: ' + ((e && e.message) || (e && e.code) || 'failed'); await F.updateDoc(it.ref, {tries: (it.v.tries || 0) + 1, err: String((e && e.message) || (e && e.code) || '').slice(0, 300)}).catch(function () {}); if (e && e.code === 'ghl_auth') { authStop = true; break; } }
+          }
+        } while (boxAgain && !authStop);
       } finally { boxBusy = false; poke(); }
     }
     /* Sticky tags describe the contact; event tags start GoHighLevel workflows ("Contact Tag added"). An event tag

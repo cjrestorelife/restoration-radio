@@ -1409,6 +1409,14 @@ function vAbout() {
       <li>Your public profile shows the details you choose to share, including any booking email.</li></ul></div>
     <div class="card" style="margin-top:16px"><h2>Privacy</h2><p class="lede" style="margin-top:8px;font-size:16px">We keep what the app needs to work: your account id, the profile you create, your submissions and requests, comments and chat messages, and your private crate. Other listeners see your display name next to what you post. If you choose, your first name and dedication may be read on air. Live presence shows who is in the room right now and isn’t stored. We don’t sell data or run ad tracking.${window.RR_CRM && window.RR_CRM.on ? ' When you sign in, build an artist profile or submit a song, your name, email and those details go to the station’s own contact system (GoHighLevel, run by Restoration Media Group) so the team can reply and follow up about your music. Ask us any time to be removed.' : ''}</p></div>
     <div class="card" style="margin-top:16px"><h2>Listening on a facility tablet</h2><p class="lede" style="margin-top:8px;font-size:16px">Facility mode turns a device into a listening-only player: songs cleared for facilities, large controls, and no chat, links or contact details. Switch it on in Listening settings.</p></div>
+    <div class="card" style="margin-top:16px" id="dmca"><h2>Copyright and DMCA</h2>
+      <p class="lede" style="margin-top:8px;font-size:16px">If you believe something on Restoration Radio infringes your copyright, send a notice to our designated agent. We respond quickly and take material down while we look into it.</p>
+      <ul class="rules" style="margin-top:10px">
+        <li><b>Designated agent:</b> Copyright Agent, Restoration Media Group LLC (doing business as Restoration Radio and Restoration Records)</li>
+        <li><b>Email:</b> ${esc(LIC_MAIL)} · <b>Phone:</b> (404) 704-0718</li>
+        <li><b>Mail:</b> ${S.config.dmcaAddr ? esc(S.config.dmcaAddr) : 'the address listed for Restoration Media Group LLC in the U.S. Copyright Office DMCA Designated Agent Directory'}</li>
+        <li>Your notice should include: the work you own, the song or page on the station that infringes it, your contact details, a statement that you believe in good faith the use isn’t authorized, a statement that your notice is accurate and, under penalty of perjury, that you own or are authorized to act for the rights, and your physical or electronic signature.</li>
+        <li>Artists whose music was taken down can send a counter-notice to the same agent. Accounts that repeatedly upload infringing music are closed.</li></ul></div>
     <div class="card" style="margin-top:16px"><h2>Contact</h2><div class="cline" style="margin-top:10px">${icon('mail')}<span class="mono">${esc(em)}</span><button class="btn ghost sm" data-act="copy" data-v="${esc(em)}">${icon('copy')}Copy</button></div>
       <div class="cline" style="margin-top:8px">${icon('phone')}<span class="mono">(404) 704-0718</span><button class="btn ghost sm" data-act="copy" data-v="(404) 704-0718">${icon('copy')}Copy</button></div>
       <div class="cline" style="margin-top:8px">${icon('ig')}<span class="mono">@restorationstudiosofficial</span></div>
@@ -1568,6 +1576,7 @@ function cStation() {
   const c = S.config; const L = c.links || {};
   return `<form class="card stack" id="station-form"><h2>Station settings</h2>
     <div class="field"><label for="st-contact">Station contact email</label><input class="inp" id="st-contact" type="email" value="${esc(c.contact || '')}" placeholder="${esc(LIC_MAIL)}"></div>
+    <div class="field"><label for="st-dmca">DMCA agent mailing address</label><input class="inp" id="st-dmca" value="${esc(c.dmcaAddr || '')}" placeholder="Same address as the DMCA filing at the Copyright Office"><p class="small muted" style="margin-top:4px">Shown on the About page under Copyright and DMCA. Keep it identical to the Copyright Office filing.</p></div>
     <h3 style="margin-top:8px">Licenses the station holds</h3>
     <p class="small muted" style="margin:-4px 0 4px">Check only what the station has actually signed and paid for. Songs from artists who signed the artist license don’t need these. Songs on “station’s licenses only” need SoundExchange plus the PROs for their writers.</p>
     <div class="row" style="flex-wrap:wrap;gap:14px">${[['sx','SoundExchange (webcasting)'],['ascap','ASCAP'],['bmi','BMI'],['sesac','SESAC'],['gmr','GMR']].map(([k, n]) => `<label class="chk"><input type="checkbox" id="held-${k}" ${(c.held || {})[k] ? 'checked' : ''}>${esc(n)}</label>`).join('')}</div>
@@ -2067,8 +2076,9 @@ document.addEventListener('submit', async e => {
     for (const k of ['studios','biblebeats','studiogrind','records','films','give']) { const v = $('#ln-' + k).value.trim(); if (v && !https(v)) bad.push(k); else if (v) links[k] = v; }
     if (bad.length) { toast('Use full https:// links.'); return; }
     const contact = clip($('#st-contact').value, 120); if (contact && !EMAIL_RE.test(contact)) { toast('Check the contact email.'); return; }
+    const dmcaAddr = clip(($('#st-dmca') || {value:''}).value.trim(), 200);
     const base = {...S.config}; delete base.id;
-    try { const held = Object.fromEntries(['sx','ascap','bmi','sesac','gmr'].map(k => [k, !!($('#held-' + k) || {}).checked])); await S.db.doc('station/config').set({...base, contact, links, held, updatedAt:Date.now()}); toast('Settings saved.', 'ok'); } catch (er) { toast(errMsg(er)); }
+    try { const held = Object.fromEntries(['sx','ascap','bmi','sesac','gmr'].map(k => [k, !!($('#held-' + k) || {}).checked])); await S.db.doc('station/config').set({...base, contact, dmcaAddr, links, held, updatedAt:Date.now()}); toast('Settings saved.', 'ok'); } catch (er) { toast(errMsg(er)); }
   }
   if (f.id === 'ghl-form') {
     const loc = $('#ghl-loc').value.trim(), tok = $('#ghl-token').value.trim();
